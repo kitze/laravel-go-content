@@ -1,0 +1,986 @@
+package content
+
+import (
+	"fmt"
+	"io/fs"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+	"unicode"
+
+	"go.laravel.com/head"
+)
+
+// Document is a fully parsed and compiled Markdown content document.
+type Document struct {
+	Frontmatter
+	SourcePath         string    `json:"sourcePath"`
+	Markdown           string    `json:"markdown"`
+	HTML               string    `json:"html"`
+	TOC                []Heading `json:"toc"`
+	Excerpt            string    `json:"excerpt"`
+	WordCount          int       `json:"wordCount"`
+	ReadingTimeMinutes int       `json:"readingTimeMinutes"`
+	plainText          string
+}
+
+// Summary is a lightweight metadata projection of Document without full Markdown/HTML bodies.
+type Summary struct {
+	Frontmatter
+	Excerpt            string `json:"excerpt"`
+	WordCount          int    `json:"wordCount"`
+	ReadingTimeMinutes int    `json:"readingTimeMinutes"`
+}
+
+// EmbeddedEntry pairs a relative source name (e.g. "posts/hello.md") with raw Markdown bytes.
+type EmbeddedEntry struct {
+	SourcePath string
+	Content    string
+}
+
+// ParseDocument parses a single Markdown file with optional YAML frontmatter.
+func ParseDocument(sourceName, raw string, opts ...RenderOptions) (*Document, error) {
+	opt := DefaultRenderOptions()
+	if len(opts) > 0 {
+		opt = opts[0].normalized()
+	}
+
+	split, err := SplitFrontmatter(sourceName, raw)
+	if err != nil {
+		return nil, err
+	}
+
+	rendered, err := RenderMarkdown(split.Body, opt)
+	if err != nil {
+		return nil, err
+	}
+
+	var fm Frontmatter
+	if split.HasFrontmatter {
+		reqTitle := opt.RequireFrontmatterTitle && rendered.FirstH1 == ""
+		fm, err = ParseFrontmatter(sourceName, split.FrontmatterYAML, "", reqTitle)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		slug, sErr := ValidateSlug(sourceName, DeriveSlugFromSource(sourceName))
+		if sErr != nil {
+			return nil, sErr
+		}
+		fm = Frontmatter{
+			Slug:  slug,
+			Tags:  []string{},
+			Extra: map[string]any{},
+		}
+	}
+
+	if fm.Title == "" {
+		switch {
+		case rendered.FirstH1 != "":
+			fm.Title = rendered.FirstH1
+		case opt.RequireFrontmatterTitle:
+			return nil, &Error{
+				Kind:    ErrKindMissingField,
+				Message: fmt.Sprintf("missing or empty required field 'title' in %q", sourceName),
+			}
+		default:
+			fm.Title = humanizeSlug(fm.Slug)
+		}
+	}
+
+	excerpt := rendered.Excerpt
+	if excerpt == "" {
+		excerpt = fm.Description
+	}
+
+	return &Document{
+		Frontmatter:        fm,
+		SourcePath:         sourceName,
+		Markdown:           split.Body,
+		HTML:               rendered.HTML,
+		TOC:                rendered.TOC,
+		Excerpt:            excerpt,
+		WordCount:          rendered.WordCount,
+		ReadingTimeMinutes: rendered.ReadingTimeMinutes,
+		plainText:          rendered.PlainText,
+	}, nil
+}
+
+// IsPublished reports whether the document is not marked as a draft.
+func (d *Document) IsPublished() bool { return !d.Draft }
+
+// SummaryText returns Frontmatter.Description when set, otherwise falls back to Excerpt.
+func (d *Document) SummaryText() string {
+	if strings.TrimSpace(d.Description) != "" {
+		return d.Description
+	}
+	return d.Excerpt
+}
+
+// LastModified returns Updated when set, otherwise Date.
+func (d *Document) LastModified() string {
+	if strings.TrimSpace(d.Updated) != "" {
+		return d.Updated
+	}
+	return d.Date
+}
+
+// ToSummary builds a lightweight Summary without Markdown or HTML.
+func (d *Document) ToSummary() Summary {
+	return Summary{
+		Frontmatter:        d.Frontmatter,
+		Excerpt:            d.Excerpt,
+		WordCount:          d.WordCount,
+		ReadingTimeMinutes: d.ReadingTimeMinutes,
+	}
+}
+
+// Head builds SEO and OpenGraph go.laravel.com/head.Head metadata for this document.
+func (d *Document) Head(canonicalURL string) head.Head {
+	h := head.Head{
+		Title:       d.Title,
+		Description: d.SummaryText(),
+		Type:        "article",
+		Meta:        map[string]string{},
+	}
+	if strings.TrimSpace(canonicalURL) != "" {
+		h.Canonical = head.CanonicalURL(canonicalURL)
+	}
+	if d.Cover != "" {
+		h.Images = []head.Image{{URL: d.Cover, Alt: d.Title}}
+	}
+	if d.Date != "" {
+		h.Meta["article:published_time"] = d.Date
+	}
+	if d.Updated != "" {
+		h.Meta["article:modified_time"] = d.Updated
+	}
+	if d.Author != "" {
+		h.Meta["article:author"] = d.Author
+	}
+	if d.Category != "" {
+		h.Meta["article:section"] = d.Category
+	}
+	return h
+}
+
+// TagCount aggregates how many documents carry a tag.
+type TagCount struct {
+	Tag   string `json:"tag"`
+	Slug  string `json:"slug"`
+	Count int    `json:"count"`
+}
+
+// CategoryCount aggregates how many documents belong to a category.
+type CategoryCount struct {
+	Category string `json:"category"`
+	Slug     string `json:"slug"`
+	Count    int    `json:"count"`
+}
+
+// AdjacentDocuments holds the previous (older) and next (newer) published documents around a slug.
+type AdjacentDocuments struct {
+	Previous *Document `json:"previous,omitempty"`
+	Next     *Document `json:"next,omitempty"`
+}
+
+// Page holds one paginated slice of content items.
+type Page[T any] struct {
+	Items     []T  `json:"items"`
+	Page      int  `json:"page"`
+	PerPage   int  `json:"perPage"`
+	PageCount int  `json:"pageCount"`
+	Total     int  `json:"total"`
+	HasPrev   bool `json:"hasPrev"`
+	HasNext   bool `json:"hasNext"`
+}
+
+// BrowseQuery filters, searches, and paginates a Collection.
+type BrowseQuery struct {
+	Page          int    `json:"page,omitempty"`
+	PerPage       int    `json:"perPage,omitempty"`
+	Tag           string `json:"tag,omitempty"`
+	Category      string `json:"category,omitempty"`
+	Search        string `json:"search,omitempty"`
+	IncludeDrafts bool   `json:"includeDrafts,omitempty"`
+}
+
+// BrowseResult holds filtered & paginated items together with tag and category facets.
+type BrowseResult[T any] struct {
+	Items          []T             `json:"items"`
+	Page           int             `json:"page"`
+	PerPage        int             `json:"perPage"`
+	PageCount      int             `json:"pageCount"`
+	Total          int             `json:"total"`
+	ActiveTag      string          `json:"activeTag,omitempty"`
+	ActiveCategory string          `json:"activeCategory,omitempty"`
+	Search         string          `json:"search,omitempty"`
+	Tags           []TagCount      `json:"tags"`
+	Categories     []CategoryCount `json:"categories"`
+}
+
+// SitemapEntry is a sitemap record ready for sitemap generators.
+type SitemapEntry struct {
+	Loc        string  `json:"loc"`
+	LastMod    string  `json:"lastmod,omitempty"`
+	ChangeFreq string  `json:"changefreq,omitempty"`
+	Priority   float32 `json:"priority,omitempty"`
+	Image      string  `json:"image,omitempty"`
+}
+
+// Collection is an immutable, zero-latency indexed set of compiled Markdown documents.
+// It is safe for concurrent read access from HTTP handlers.
+type Collection struct {
+	documents []*Document
+	bySlug    map[string]int
+}
+
+// Empty returns an empty Collection.
+func Empty() *Collection {
+	return &Collection{bySlug: make(map[string]int)}
+}
+
+// LoadFS recursively loads all .md, .mdx, and .markdown files from an embedded or OS fs.FS.
+// Dotfiles and hidden directories (prefixed with ".") are skipped automatically.
+func LoadFS(fsys fs.FS, opts ...RenderOptions) (*Collection, error) {
+	if fsys == nil {
+		return Empty(), nil
+	}
+	var paths []string
+	err := fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if p == "." {
+			return nil
+		}
+		base := path.Base(p)
+		if strings.HasPrefix(base, ".") {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if !d.IsDir() && isMarkdownExt(p) {
+			paths = append(paths, p)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(paths)
+
+	docs := make([]*Document, 0, len(paths))
+	for _, p := range paths {
+		raw, err := fs.ReadFile(fsys, p)
+		if err != nil {
+			return nil, err
+		}
+		doc, err := ParseDocument(p, string(raw), opts...)
+		if err != nil {
+			return nil, err
+		}
+		docs = append(docs, doc)
+	}
+	return FromDocuments(docs)
+}
+
+// LoadEmbedded parses an explicit slice of EmbeddedEntry records into a Collection.
+func LoadEmbedded(entries []EmbeddedEntry, opts ...RenderOptions) (*Collection, error) {
+	docs := make([]*Document, 0, len(entries))
+	for _, e := range entries {
+		doc, err := ParseDocument(e.SourcePath, e.Content, opts...)
+		if err != nil {
+			return nil, err
+		}
+		docs = append(docs, doc)
+	}
+	return FromDocuments(docs)
+}
+
+// LoadDir recursively loads Markdown files from a filesystem directory,
+// skipping hidden files/directories and rejecting symlinks that escape dir.
+func LoadDir(dir string, opts ...RenderOptions) (*Collection, error) {
+	rootAbs, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return nil, err
+	}
+	rootAbs, err = filepath.Abs(rootAbs)
+	if err != nil {
+		return nil, err
+	}
+
+	var files []string
+	var walk func(curr string) error
+	walk = func(curr string) error {
+		entries, err := os.ReadDir(curr)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), ".") {
+				continue
+			}
+			full := filepath.Join(curr, entry.Name())
+			resolved, err := filepath.EvalSymlinks(full)
+			if err != nil {
+				return err
+			}
+			resolved, err = filepath.Abs(resolved)
+			if err != nil {
+				return err
+			}
+			relCheck, err := filepath.Rel(rootAbs, resolved)
+			if err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
+				return &Error{
+					Kind:    ErrKindPathEscape,
+					Message: fmt.Sprintf("refused to load path escaping content root: %q", full),
+				}
+			}
+			info, err := os.Stat(resolved)
+			if err != nil {
+				return err
+			}
+			if info.IsDir() {
+				if err := walk(resolved); err != nil {
+					return err
+				}
+			} else if isMarkdownExt(resolved) {
+				files = append(files, resolved)
+			}
+		}
+		return nil
+	}
+	if err := walk(rootAbs); err != nil {
+		return nil, err
+	}
+	sort.Strings(files)
+
+	docs := make([]*Document, 0, len(files))
+	for _, full := range files {
+		rel, err := filepath.Rel(rootAbs, full)
+		if err != nil {
+			return nil, err
+		}
+		sourceName := filepath.ToSlash(rel)
+		raw, err := os.ReadFile(full)
+		if err != nil {
+			return nil, err
+		}
+		doc, err := ParseDocument(sourceName, string(raw), opts...)
+		if err != nil {
+			return nil, err
+		}
+		docs = append(docs, doc)
+	}
+	return FromDocuments(docs)
+}
+
+// FromDocuments indexes and sorts pre-parsed documents newest-first (date DESC, undated last, slug ASC)
+// and rejects duplicate slugs.
+func FromDocuments(docs []*Document) (*Collection, error) {
+	sorted := make([]*Document, len(docs))
+	copy(sorted, docs)
+
+	sort.Slice(sorted, func(i, j int) bool {
+		da := sorted[i].Date
+		db := sorted[j].Date
+		switch {
+		case da != "" && db != "":
+			if db != da {
+				return db < da
+			}
+			return sorted[i].Slug < sorted[j].Slug
+		case da != "" && db == "":
+			return true
+		case da == "" && db != "":
+			return false
+		default:
+			return sorted[i].Slug < sorted[j].Slug
+		}
+	})
+
+	bySlug := make(map[string]int, len(sorted))
+	for i, doc := range sorted {
+		if _, exists := bySlug[doc.Slug]; exists {
+			return nil, &Error{
+				Kind:    ErrKindDuplicateSlug,
+				Message: fmt.Sprintf("duplicate content slug %q", doc.Slug),
+			}
+		}
+		bySlug[doc.Slug] = i
+	}
+	return &Collection{documents: sorted, bySlug: bySlug}, nil
+}
+
+// Len returns total documents including drafts.
+func (c *Collection) Len() int { return len(c.documents) }
+
+// IsEmpty reports whether the collection contains zero documents.
+func (c *Collection) IsEmpty() bool { return len(c.documents) == 0 }
+
+// All returns all documents (including drafts) sorted newest-first.
+func (c *Collection) All() []*Document {
+	out := make([]*Document, len(c.documents))
+	copy(out, c.documents)
+	return out
+}
+
+// Published returns published (!Draft) documents sorted newest-first.
+func (c *Collection) Published() []*Document {
+	out := make([]*Document, 0, len(c.documents))
+	for _, doc := range c.documents {
+		if doc.IsPublished() {
+			out = append(out, doc)
+		}
+	}
+	return out
+}
+
+// Visible returns All() when includeDrafts is true, or Published() when false.
+func (c *Collection) Visible(includeDrafts bool) []*Document {
+	if includeDrafts {
+		return c.All()
+	}
+	return c.Published()
+}
+
+// PublishedAsOf returns published documents whose Date (if set) is <= asOfISO.
+func (c *Collection) PublishedAsOf(asOfISO string) []*Document {
+	out := make([]*Document, 0, len(c.documents))
+	for _, doc := range c.documents {
+		if doc.IsPublished() && (doc.Date == "" || doc.Date <= asOfISO) {
+			out = append(out, doc)
+		}
+	}
+	return out
+}
+
+// Drafts returns draft documents sorted newest-first.
+func (c *Collection) Drafts() []*Document {
+	var out []*Document
+	for _, doc := range c.documents {
+		if doc.Draft {
+			out = append(out, doc)
+		}
+	}
+	return out
+}
+
+// Get looks up any document (including drafts) by canonical slug.
+func (c *Collection) Get(slug string) (*Document, bool) {
+	key := strings.Trim(strings.TrimSpace(slug), "/")
+	idx, ok := c.bySlug[key]
+	if !ok {
+		return nil, false
+	}
+	return c.documents[idx], true
+}
+
+// GetPublished looks up a published document by canonical slug (returns false for drafts).
+func (c *Collection) GetPublished(slug string) (*Document, bool) {
+	doc, ok := c.Get(slug)
+	if !ok || !doc.IsPublished() {
+		return nil, false
+	}
+	return doc, true
+}
+
+// ByTag returns published documents matching tag (case-insensitive or by tag slug).
+func (c *Collection) ByTag(tag string) []*Document {
+	needle := strings.TrimSpace(tag)
+	if needle == "" {
+		return nil
+	}
+	needleSlug := Slugify(needle)
+	var out []*Document
+	for _, doc := range c.documents {
+		if !doc.IsPublished() {
+			continue
+		}
+		for _, t := range doc.Tags {
+			if strings.EqualFold(t, needle) || Slugify(t) == needleSlug {
+				out = append(out, doc)
+				break
+			}
+		}
+	}
+	return out
+}
+
+// ByCategory returns published documents matching category (case-insensitive or by category slug).
+func (c *Collection) ByCategory(category string) []*Document {
+	needle := strings.TrimSpace(category)
+	if needle == "" {
+		return nil
+	}
+	needleSlug := Slugify(needle)
+	var out []*Document
+	for _, doc := range c.documents {
+		if doc.IsPublished() && doc.Category != "" &&
+			(strings.EqualFold(doc.Category, needle) || Slugify(doc.Category) == needleSlug) {
+			out = append(out, doc)
+		}
+	}
+	return out
+}
+
+// Tags returns all tags across published documents with post counts sorted alphabetically.
+func (c *Collection) Tags() []TagCount {
+	return tagsForDocs(c.Published())
+}
+
+// Categories returns all categories across published documents with post counts sorted alphabetically.
+func (c *Collection) Categories() []CategoryCount {
+	return categoriesForDocs(c.Published())
+}
+
+// Search performs case-insensitive multi-term AND search across published documents,
+// ranked by weighted matches across title (10), tags (6), category (4), description (3), and body (1).
+func (c *Collection) Search(query string) []*Document {
+	return c.SearchWithDrafts(query, false)
+}
+
+// SearchWithDrafts runs weighted multi-term search optionally including drafts.
+func (c *Collection) SearchWithDrafts(query string, includeDrafts bool) []*Document {
+	terms := tokenizeQuery(query)
+	base := c.Visible(includeDrafts)
+	if len(terms) == 0 {
+		return base
+	}
+
+	type scoredDoc struct {
+		score int
+		idx   int
+		doc   *Document
+	}
+	var scored []scoredDoc
+	for idx, doc := range base {
+		if sc := scoreDocument(doc, terms); sc > 0 {
+			scored = append(scored, scoredDoc{score: sc, idx: idx, doc: doc})
+		}
+	}
+	sort.Slice(scored, func(i, j int) bool {
+		if scored[i].score != scored[j].score {
+			return scored[i].score > scored[j].score
+		}
+		return scored[i].idx < scored[j].idx
+	})
+
+	out := make([]*Document, len(scored))
+	for i, s := range scored {
+		out[i] = s.doc
+	}
+	return out
+}
+
+// Paginate paginates published documents (1-indexed page clamped to 1..=PageCount).
+func (c *Collection) Paginate(page, perPage int) Page[*Document] {
+	return paginateSlice(c.Published(), page, perPage)
+}
+
+// Browse combines tag/category filtering, weighted full-text search, facets, and pagination.
+func (c *Collection) Browse(query BrowseQuery) BrowseResult[*Document] {
+	base := c.Visible(query.IncludeDrafts)
+	tags := tagsForDocs(base)
+	categories := categoriesForDocs(base)
+
+	var activeTag string
+	if needle := strings.TrimSpace(query.Tag); needle != "" {
+		ns := Slugify(needle)
+		for _, t := range tags {
+			if strings.EqualFold(t.Tag, needle) || t.Slug == ns {
+				activeTag = t.Tag
+				break
+			}
+		}
+	}
+
+	var activeCat string
+	if needle := strings.TrimSpace(query.Category); needle != "" {
+		ns := Slugify(needle)
+		for _, cat := range categories {
+			if strings.EqualFold(cat.Category, needle) || cat.Slug == ns {
+				activeCat = cat.Category
+				break
+			}
+		}
+	}
+
+	searchTrimmed := strings.TrimSpace(query.Search)
+	terms := tokenizeQuery(searchTrimmed)
+
+	type scoredDoc struct {
+		score int
+		idx   int
+		doc   *Document
+	}
+	var filtered []scoredDoc
+	for idx, doc := range base {
+		if activeTag != "" {
+			matched := false
+			for _, t := range doc.Tags {
+				if strings.EqualFold(t, activeTag) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
+		if activeCat != "" && !strings.EqualFold(doc.Category, activeCat) {
+			continue
+		}
+		if len(terms) == 0 {
+			filtered = append(filtered, scoredDoc{idx: idx, doc: doc})
+		} else if sc := scoreDocument(doc, terms); sc > 0 {
+			filtered = append(filtered, scoredDoc{score: sc, idx: idx, doc: doc})
+		}
+	}
+	if len(terms) > 0 {
+		sort.Slice(filtered, func(i, j int) bool {
+			if filtered[i].score != filtered[j].score {
+				return filtered[i].score > filtered[j].score
+			}
+			return filtered[i].idx < filtered[j].idx
+		})
+	}
+
+	docs := make([]*Document, len(filtered))
+	for i, s := range filtered {
+		docs[i] = s.doc
+	}
+	perPage := query.PerPage
+	if perPage <= 0 {
+		perPage = DefaultPostsPerPage
+	}
+	pageNum := query.Page
+	if pageNum <= 0 {
+		pageNum = 1
+	}
+	pg := paginateSlice(docs, pageNum, perPage)
+
+	return BrowseResult[*Document]{
+		Items:          pg.Items,
+		Page:           pg.Page,
+		PerPage:        pg.PerPage,
+		PageCount:      pg.PageCount,
+		Total:          pg.Total,
+		ActiveTag:      activeTag,
+		ActiveCategory: activeCat,
+		Search:         searchTrimmed,
+		Tags:           tags,
+		Categories:     categories,
+	}
+}
+
+// Adjacent returns the previous (older) and next (newer) published documents around slug.
+func (c *Collection) Adjacent(slug string) AdjacentDocuments {
+	published := c.Published()
+	key := strings.Trim(strings.TrimSpace(slug), "/")
+	for pos, doc := range published {
+		if doc.Slug == key {
+			var adj AdjacentDocuments
+			if pos > 0 {
+				adj.Next = published[pos-1]
+			}
+			if pos+1 < len(published) {
+				adj.Previous = published[pos+1]
+			}
+			return adj
+		}
+	}
+	return AdjacentDocuments{}
+}
+
+// Related returns up to limit published documents related to slug by overlapping tags and category.
+func (c *Collection) Related(slug string, limit int) []*Document {
+	if limit <= 0 {
+		return nil
+	}
+	target, ok := c.Get(slug)
+	if !ok {
+		return nil
+	}
+	targetTags := make(map[string]struct{}, len(target.Tags))
+	for _, t := range target.Tags {
+		targetTags[strings.ToLower(t)] = struct{}{}
+	}
+	targetCat := strings.ToLower(target.Category)
+
+	type relDoc struct {
+		overlap int
+		idx     int
+		doc     *Document
+	}
+	var scored []relDoc
+	for idx, doc := range c.documents {
+		if !doc.IsPublished() || doc.Slug == target.Slug {
+			continue
+		}
+		overlap := 0
+		for _, t := range doc.Tags {
+			if _, ok := targetTags[strings.ToLower(t)]; ok {
+				overlap += 2
+			}
+		}
+		if targetCat != "" && strings.ToLower(doc.Category) == targetCat {
+			overlap++
+		}
+		if overlap > 0 {
+			scored = append(scored, relDoc{overlap: overlap, idx: idx, doc: doc})
+		}
+	}
+	sort.Slice(scored, func(i, j int) bool {
+		if scored[i].overlap != scored[j].overlap {
+			return scored[i].overlap > scored[j].overlap
+		}
+		return scored[i].idx < scored[j].idx
+	})
+	if len(scored) > limit {
+		scored = scored[:limit]
+	}
+	out := make([]*Document, len(scored))
+	for i, s := range scored {
+		out[i] = s.doc
+	}
+	return out
+}
+
+// SitemapEntries builds canonical sitemap entries for all published documents.
+func (c *Collection) SitemapEntries(siteURL, basePath string) ([]SitemapEntry, error) {
+	base, err := validateSiteURL(siteURL)
+	if err != nil {
+		return nil, err
+	}
+	prefix := normalizeBasePath(basePath)
+	published := c.Published()
+	out := make([]SitemapEntry, 0, len(published))
+	for _, doc := range published {
+		var img string
+		if doc.Cover != "" {
+			if strings.HasPrefix(doc.Cover, "http://") || strings.HasPrefix(doc.Cover, "https://") {
+				img = doc.Cover
+			} else {
+				img = strings.TrimRight(base, "/") + "/" + strings.TrimLeft(doc.Cover, "/")
+			}
+		}
+		out = append(out, SitemapEntry{
+			Loc:        joinURL(base, prefix, doc.Slug),
+			LastMod:    doc.LastModified(),
+			ChangeFreq: "weekly",
+			Priority:   0.7,
+			Image:      img,
+		})
+	}
+	return out, nil
+}
+
+func isMarkdownExt(p string) bool {
+	ext := strings.ToLower(path.Ext(p))
+	return ext == ".md" || ext == ".mdx" || ext == ".markdown"
+}
+
+func tagsForDocs(docs []*Document) []TagCount {
+	type entry struct {
+		display string
+		count   int
+	}
+	counts := make(map[string]*entry)
+	for _, doc := range docs {
+		for _, tag := range doc.Tags {
+			key := strings.ToLower(tag)
+			if e, ok := counts[key]; ok {
+				e.count++
+			} else {
+				counts[key] = &entry{display: tag, count: 1}
+			}
+		}
+	}
+	keys := make([]string, 0, len(counts))
+	for k := range counts {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]TagCount, 0, len(keys))
+	for _, k := range keys {
+		e := counts[k]
+		out = append(out, TagCount{Tag: e.display, Slug: Slugify(e.display), Count: e.count})
+	}
+	return out
+}
+
+func categoriesForDocs(docs []*Document) []CategoryCount {
+	type entry struct {
+		display string
+		count   int
+	}
+	counts := make(map[string]*entry)
+	for _, doc := range docs {
+		if doc.Category == "" {
+			continue
+		}
+		key := strings.ToLower(doc.Category)
+		if e, ok := counts[key]; ok {
+			e.count++
+		} else {
+			counts[key] = &entry{display: doc.Category, count: 1}
+		}
+	}
+	keys := make([]string, 0, len(counts))
+	for k := range counts {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]CategoryCount, 0, len(keys))
+	for _, k := range keys {
+		e := counts[k]
+		out = append(out, CategoryCount{Category: e.display, Slug: Slugify(e.display), Count: e.count})
+	}
+	return out
+}
+
+func tokenizeQuery(q string) []string {
+	raw := strings.Fields(q)
+	terms := make([]string, 0, len(raw))
+	for _, tok := range raw {
+		if lower := strings.ToLower(tok); lower != "" {
+			terms = append(terms, lower)
+		}
+	}
+	return terms
+}
+
+func scoreDocument(doc *Document, terms []string) int {
+	title := strings.ToLower(doc.Title)
+	desc := strings.ToLower(doc.Description)
+	cat := strings.ToLower(doc.Category)
+	body := strings.ToLower(doc.plainText)
+	tags := make([]string, len(doc.Tags))
+	for i, t := range doc.Tags {
+		tags[i] = strings.ToLower(t)
+	}
+
+	total := 0
+	for _, term := range terms {
+		score := 0
+		if strings.Contains(title, term) {
+			score += 10
+		}
+		for _, t := range tags {
+			if strings.Contains(t, term) {
+				score += 6
+				break
+			}
+		}
+		if strings.Contains(cat, term) {
+			score += 4
+		}
+		if strings.Contains(desc, term) {
+			score += 3
+		}
+		if strings.Contains(body, term) {
+			score += 1
+		}
+		if score == 0 {
+			return 0
+		}
+		total += score
+	}
+	return total
+}
+
+func paginateSlice[T any](items []T, page, perPage int) Page[T] {
+	if perPage < 1 {
+		perPage = 1
+	}
+	total := len(items)
+	pageCount := (total + perPage - 1) / perPage
+	if pageCount < 1 {
+		pageCount = 1
+	}
+	if page < 1 {
+		page = 1
+	}
+	if page > pageCount {
+		page = pageCount
+	}
+	start := (page - 1) * perPage
+	end := start + perPage
+	if start > total {
+		start = total
+	}
+	if end > total {
+		end = total
+	}
+	slice := make([]T, end-start)
+	copy(slice, items[start:end])
+
+	return Page[T]{
+		Items:     slice,
+		Page:      page,
+		PerPage:   perPage,
+		PageCount: pageCount,
+		Total:     total,
+		HasPrev:   page > 1,
+		HasNext:   page < pageCount,
+	}
+}
+
+func humanizeSlug(slug string) string {
+	leaf := slug
+	if idx := strings.LastIndexByte(slug, '/'); idx >= 0 {
+		leaf = slug[idx+1:]
+	}
+	parts := strings.FieldsFunc(leaf, func(r rune) bool { return r == '-' || r == '_' })
+	for i, p := range parts {
+		runes := []rune(p)
+		if len(runes) > 0 {
+			runes[0] = unicode.ToUpper(runes[0])
+			parts[i] = string(runes)
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+func validateSiteURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", &Error{Kind: ErrKindInvalidConfig, Message: "site_url must not be empty"}
+	}
+	for _, r := range trimmed {
+		if unicode.IsControl(r) {
+			return "", &Error{Kind: ErrKindInvalidConfig, Message: "site_url must not contain control characters"}
+		}
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", &Error{Kind: ErrKindInvalidConfig, Message: fmt.Sprintf("invalid site_url %q: must use http:// or https:// with host", trimmed)}
+	}
+	if u.User != nil {
+		return "", &Error{Kind: ErrKindInvalidConfig, Message: "site_url must not embed credentials"}
+	}
+	return strings.TrimRight(u.String(), "/"), nil
+}
+
+func normalizeBasePath(raw string) string {
+	trimmed := strings.Trim(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return ""
+	}
+	return "/" + trimmed
+}
+
+func joinURL(siteURL, basePath, slug string) string {
+	site := strings.TrimRight(siteURL, "/")
+	cleanSlug := strings.Trim(slug, "/")
+	if basePath == "" {
+		return site + "/" + cleanSlug
+	}
+	return site + basePath + "/" + cleanSlug
+}

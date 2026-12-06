@@ -231,16 +231,28 @@ type SitemapEntry struct {
 	Image      string  `json:"image,omitempty"`
 }
 
+type docSearchIndex struct {
+	title string
+	desc  string
+	cat   string
+	body  string
+	tags  []string
+}
+
 // Collection is an immutable, zero-latency indexed set of compiled Markdown documents.
 // It is safe for concurrent read access from HTTP handlers.
 type Collection struct {
 	documents []*Document
 	bySlug    map[string]int
+	searchIdx map[*Document]docSearchIndex
 }
 
 // Empty returns an empty Collection.
 func Empty() *Collection {
-	return &Collection{bySlug: make(map[string]int)}
+	return &Collection{
+		bySlug:    make(map[string]int),
+		searchIdx: make(map[*Document]docSearchIndex),
+	}
 }
 
 // LoadFS recursively loads all .md, .mdx, and .markdown files from an embedded or OS fs.FS.
@@ -303,7 +315,7 @@ func LoadEmbedded(entries []EmbeddedEntry, opts ...RenderOptions) (*Collection, 
 }
 
 // LoadDir recursively loads Markdown files from a filesystem directory,
-// skipping hidden files/directories and rejecting symlinks that escape dir.
+// skipping hidden files/directories, breaking symlink cycles, and rejecting symlinks that escape dir.
 func LoadDir(dir string, opts ...RenderOptions) (*Collection, error) {
 	rootAbs, err := filepath.EvalSymlinks(dir)
 	if err != nil {
@@ -314,9 +326,22 @@ func LoadDir(dir string, opts ...RenderOptions) (*Collection, error) {
 		return nil, err
 	}
 
+	root, err := os.OpenRoot(rootAbs)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+
 	var files []string
+	visitedDirs := make(map[string]bool)
+	seenFiles := make(map[string]bool)
 	var walk func(curr string) error
 	walk = func(curr string) error {
+		if visitedDirs[curr] {
+			return nil
+		}
+		visitedDirs[curr] = true
+
 		entries, err := os.ReadDir(curr)
 		if err != nil {
 			return err
@@ -349,7 +374,8 @@ func LoadDir(dir string, opts ...RenderOptions) (*Collection, error) {
 				if err := walk(resolved); err != nil {
 					return err
 				}
-			} else if isMarkdownExt(resolved) {
+			} else if isMarkdownExt(resolved) && !seenFiles[resolved] {
+				seenFiles[resolved] = true
 				files = append(files, resolved)
 			}
 		}
@@ -367,7 +393,7 @@ func LoadDir(dir string, opts ...RenderOptions) (*Collection, error) {
 			return nil, err
 		}
 		sourceName := filepath.ToSlash(rel)
-		raw, err := os.ReadFile(full)
+		raw, err := root.ReadFile(rel)
 		if err != nil {
 			return nil, err
 		}
@@ -391,6 +417,14 @@ func FromDocuments(docs []*Document) (*Collection, error) {
 		db := sorted[j].Date
 		switch {
 		case da != "" && db != "":
+			ta, oka := parseContentTimestamp(da)
+			tb, okb := parseContentTimestamp(db)
+			if oka && okb {
+				if !ta.Equal(tb) {
+					return ta.After(tb)
+				}
+				return sorted[i].Slug < sorted[j].Slug
+			}
 			if db != da {
 				return db < da
 			}
@@ -405,6 +439,7 @@ func FromDocuments(docs []*Document) (*Collection, error) {
 	})
 
 	bySlug := make(map[string]int, len(sorted))
+	searchIdx := make(map[*Document]docSearchIndex, len(sorted))
 	for i, doc := range sorted {
 		if _, exists := bySlug[doc.Slug]; exists {
 			return nil, &Error{
@@ -413,8 +448,9 @@ func FromDocuments(docs []*Document) (*Collection, error) {
 			}
 		}
 		bySlug[doc.Slug] = i
+		searchIdx[doc] = buildSearchIndex(doc)
 	}
-	return &Collection{documents: sorted, bySlug: bySlug}, nil
+	return &Collection{documents: sorted, bySlug: bySlug, searchIdx: searchIdx}, nil
 }
 
 // Len returns total documents including drafts.
@@ -451,9 +487,25 @@ func (c *Collection) Visible(includeDrafts bool) []*Document {
 
 // PublishedAsOf returns published documents whose Date (if set) is <= asOfISO.
 func (c *Collection) PublishedAsOf(asOfISO string) []*Document {
+	asOfTS, hasAsOfTS := parseContentTimestamp(asOfISO)
 	out := make([]*Document, 0, len(c.documents))
 	for _, doc := range c.documents {
-		if doc.IsPublished() && (doc.Date == "" || doc.Date <= asOfISO) {
+		if !doc.IsPublished() {
+			continue
+		}
+		if doc.Date == "" {
+			out = append(out, doc)
+			continue
+		}
+		if hasAsOfTS {
+			if docTS, ok := parseContentTimestamp(doc.Date); ok {
+				if !docTS.After(asOfTS) {
+					out = append(out, doc)
+				}
+				continue
+			}
+		}
+		if doc.Date <= asOfISO {
 			out = append(out, doc)
 		}
 	}
@@ -560,7 +612,7 @@ func (c *Collection) SearchWithDrafts(query string, includeDrafts bool) []*Docum
 	}
 	var scored []scoredDoc
 	for idx, doc := range base {
-		if sc := scoreDocument(doc, terms); sc > 0 {
+		if sc := c.scoreDoc(doc, terms); sc > 0 {
 			scored = append(scored, scoredDoc{score: sc, idx: idx, doc: doc})
 		}
 	}
@@ -589,22 +641,24 @@ func (c *Collection) Browse(query BrowseQuery) BrowseResult[*Document] {
 	tags := tagsForDocs(base)
 	categories := categoriesForDocs(base)
 
+	tagNeedle := strings.TrimSpace(query.Tag)
 	var activeTag string
-	if needle := strings.TrimSpace(query.Tag); needle != "" {
-		ns := Slugify(needle)
+	if tagNeedle != "" {
+		ns := Slugify(tagNeedle)
 		for _, t := range tags {
-			if strings.EqualFold(t.Tag, needle) || t.Slug == ns {
+			if strings.EqualFold(t.Tag, tagNeedle) || t.Slug == ns {
 				activeTag = t.Tag
 				break
 			}
 		}
 	}
 
+	catNeedle := strings.TrimSpace(query.Category)
 	var activeCat string
-	if needle := strings.TrimSpace(query.Category); needle != "" {
-		ns := Slugify(needle)
+	if catNeedle != "" {
+		ns := Slugify(catNeedle)
 		for _, cat := range categories {
-			if strings.EqualFold(cat.Category, needle) || cat.Slug == ns {
+			if strings.EqualFold(cat.Category, catNeedle) || cat.Slug == ns {
 				activeCat = cat.Category
 				break
 			}
@@ -620,26 +674,30 @@ func (c *Collection) Browse(query BrowseQuery) BrowseResult[*Document] {
 		doc   *Document
 	}
 	var filtered []scoredDoc
-	for idx, doc := range base {
-		if activeTag != "" {
-			matched := false
-			for _, t := range doc.Tags {
-				if strings.EqualFold(t, activeTag) {
-					matched = true
-					break
+	if (tagNeedle != "" && activeTag == "") || (catNeedle != "" && activeCat == "") {
+		// Requested tag or category does not exist in this collection: return zero items.
+	} else {
+		for idx, doc := range base {
+			if activeTag != "" {
+				matched := false
+				for _, t := range doc.Tags {
+					if strings.EqualFold(t, activeTag) {
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					continue
 				}
 			}
-			if !matched {
+			if activeCat != "" && !strings.EqualFold(doc.Category, activeCat) {
 				continue
 			}
-		}
-		if activeCat != "" && !strings.EqualFold(doc.Category, activeCat) {
-			continue
-		}
-		if len(terms) == 0 {
-			filtered = append(filtered, scoredDoc{idx: idx, doc: doc})
-		} else if sc := scoreDocument(doc, terms); sc > 0 {
-			filtered = append(filtered, scoredDoc{score: sc, idx: idx, doc: doc})
+			if len(terms) == 0 {
+				filtered = append(filtered, scoredDoc{idx: idx, doc: doc})
+			} else if sc := c.scoreDoc(doc, terms); sc > 0 {
+				filtered = append(filtered, scoredDoc{score: sc, idx: idx, doc: doc})
+			}
 		}
 	}
 	if len(terms) > 0 {
@@ -845,46 +903,80 @@ func categoriesForDocs(docs []*Document) []CategoryCount {
 	return out
 }
 
-func tokenizeQuery(q string) []string {
-	raw := strings.Fields(q)
-	terms := make([]string, 0, len(raw))
-	for _, tok := range raw {
-		if lower := strings.ToLower(tok); lower != "" {
-			terms = append(terms, lower)
-		}
-	}
-	return terms
-}
+const (
+	maxSearchTerms     = 16
+	maxSearchTermRunes = 128
+)
 
-func scoreDocument(doc *Document, terms []string) int {
-	title := strings.ToLower(doc.Title)
-	desc := strings.ToLower(doc.Description)
-	cat := strings.ToLower(doc.Category)
-	body := strings.ToLower(doc.plainText)
+func buildSearchIndex(doc *Document) docSearchIndex {
 	tags := make([]string, len(doc.Tags))
 	for i, t := range doc.Tags {
 		tags[i] = strings.ToLower(t)
 	}
+	return docSearchIndex{
+		title: strings.ToLower(doc.Title),
+		desc:  strings.ToLower(doc.Description),
+		cat:   strings.ToLower(doc.Category),
+		body:  strings.ToLower(doc.plainText),
+		tags:  tags,
+	}
+}
 
+func tokenizeQuery(q string) []string {
+	raw := strings.Fields(q)
+	if len(raw) == 0 {
+		return nil
+	}
+	terms := make([]string, 0, min(len(raw), maxSearchTerms))
+	seen := make(map[string]struct{}, min(len(raw), maxSearchTerms))
+	for _, tok := range raw {
+		if len(terms) >= maxSearchTerms {
+			break
+		}
+		lower := strings.ToLower(tok)
+		if lower == "" {
+			continue
+		}
+		if runes := []rune(lower); len(runes) > maxSearchTermRunes {
+			lower = string(runes[:maxSearchTermRunes])
+		}
+		if _, dup := seen[lower]; dup {
+			continue
+		}
+		seen[lower] = struct{}{}
+		terms = append(terms, lower)
+	}
+	return terms
+}
+
+func (c *Collection) scoreDoc(doc *Document, terms []string) int {
+	idx, ok := c.searchIdx[doc]
+	if !ok {
+		idx = buildSearchIndex(doc)
+	}
+	return scoreIndexedDoc(idx, terms)
+}
+
+func scoreIndexedDoc(idx docSearchIndex, terms []string) int {
 	total := 0
 	for _, term := range terms {
 		score := 0
-		if strings.Contains(title, term) {
+		if strings.Contains(idx.title, term) {
 			score += 10
 		}
-		for _, t := range tags {
+		for _, t := range idx.tags {
 			if strings.Contains(t, term) {
 				score += 6
 				break
 			}
 		}
-		if strings.Contains(cat, term) {
+		if strings.Contains(idx.cat, term) {
 			score += 4
 		}
-		if strings.Contains(desc, term) {
+		if strings.Contains(idx.desc, term) {
 			score += 3
 		}
-		if strings.Contains(body, term) {
+		if strings.Contains(idx.body, term) {
 			score += 1
 		}
 		if score == 0 {
@@ -979,6 +1071,13 @@ func normalizeBasePath(raw string) string {
 func joinURL(siteURL, basePath, slug string) string {
 	site := strings.TrimRight(siteURL, "/")
 	cleanSlug := strings.Trim(slug, "/")
+	if cleanSlug != "" {
+		parts := strings.Split(cleanSlug, "/")
+		for i, seg := range parts {
+			parts[i] = url.PathEscape(seg)
+		}
+		cleanSlug = strings.Join(parts, "/")
+	}
 	if basePath == "" {
 		return site + "/" + cleanSlug
 	}

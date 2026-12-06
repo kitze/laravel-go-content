@@ -361,11 +361,20 @@ func stripMarkdownToPlainText(markdown string, opts RenderOptions) string {
 }
 
 func deduplicateID(base string, used map[string]int) string {
-	used[base]++
-	if used[base] == 1 {
+	if used[base] == 0 {
+		used[base] = 1
 		return base
 	}
-	return fmt.Sprintf("%s-%d", base, used[base])
+	n := used[base]
+	for {
+		n++
+		cand := fmt.Sprintf("%s-%d", base, n)
+		if used[cand] == 0 {
+			used[base] = n
+			used[cand] = 1
+			return cand
+		}
+	}
 }
 
 func sanitizeAttrToken(raw string) string {
@@ -412,29 +421,62 @@ func isSafeURL(raw string) bool {
 	}
 }
 
-func extractBeforeExcerptMarker(markdown string) (string, bool) {
-	lower := strings.ToLower(markdown)
-	for _, marker := range excerptMarkers {
-		if pos := strings.Index(lower, marker); pos >= 0 {
-			return markdown[:pos], true
+// asciiLower folds only ASCII A-Z to a-z, preserving exact UTF-8 byte offsets.
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
 		}
+	}
+	return string(b)
+}
+
+func extractBeforeExcerptMarker(markdown string) (string, bool) {
+	lower := asciiLower(markdown)
+	earliest := -1
+	for _, marker := range excerptMarkers {
+		if pos := strings.Index(lower, marker); pos >= 0 && (earliest < 0 || pos < earliest) {
+			earliest = pos
+		}
+	}
+	if earliest >= 0 {
+		return markdown[:earliest], true
 	}
 	return "", false
 }
 
 func stripExcerptMarkers(markdown string) string {
-	out := markdown
-	for _, marker := range excerptMarkers {
-		for {
-			lower := strings.ToLower(out)
-			pos := strings.Index(lower, marker)
-			if pos < 0 {
-				break
+	lower := asciiLower(markdown)
+	var b strings.Builder
+	i := 0
+	last := 0
+	for i < len(lower) {
+		matched := 0
+		if lower[i] == '<' {
+			for _, marker := range excerptMarkers {
+				if strings.HasPrefix(lower[i:], marker) {
+					matched = len(marker)
+					break
+				}
 			}
-			out = out[:pos] + out[pos+len(marker):]
 		}
+		if matched > 0 {
+			if b.Cap() == 0 {
+				b.Grow(len(markdown))
+			}
+			b.WriteString(markdown[last:i])
+			i += matched
+			last = i
+			continue
+		}
+		i++
 	}
-	return out
+	if last == 0 {
+		return markdown
+	}
+	b.WriteString(markdown[last:])
+	return b.String()
 }
 
 func truncateExcerpt(input string, maxChars int) string {

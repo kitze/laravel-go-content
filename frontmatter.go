@@ -173,7 +173,15 @@ func ParseFrontmatter(sourceName, yamlStr, defaultSlug string, requireTitle bool
 					Message: fmt.Sprintf("invalid YAML frontmatter in %q: expected YAML mapping at top level", sourceName),
 				}
 			}
-			val := yamlNodeToValue(root)
+			budget := 0
+			val, err := yamlNodeToValue(root, make(map[*yaml.Node]bool), &budget, 0)
+			if err != nil {
+				return Frontmatter{}, &Error{
+					Kind:    ErrKindInvalidFrontmatter,
+					Message: fmt.Sprintf("invalid YAML frontmatter in %q: %v", sourceName, err),
+					Err:     err,
+				}
+			}
 			m, ok := val.(map[string]any)
 			if !ok {
 				return Frontmatter{}, &Error{
@@ -237,8 +245,14 @@ func ParseFrontmatter(sourceName, yamlStr, defaultSlug string, requireTitle bool
 	tags := takeTags(rawMap)
 
 	// `draft` wins when explicitly present; otherwise `published: false` marks the doc as draft.
-	draftVal, hasDraft := takeOptionalBool(rawMap, "draft")
-	pubVal, hasPub := takeOptionalBool(rawMap, "published")
+	draftVal, hasDraft, err := takeOptionalBool(sourceName, rawMap, "draft")
+	if err != nil {
+		return Frontmatter{}, err
+	}
+	pubVal, hasPub, err := takeOptionalBool(sourceName, rawMap, "published")
+	if err != nil {
+		return Frontmatter{}, err
+	}
 	draft := false
 	switch {
 	case hasDraft:
@@ -268,58 +282,133 @@ func ParseFrontmatter(sourceName, yamlStr, defaultSlug string, requireTitle bool
 	}, nil
 }
 
+const (
+	maxYAMLNodes = 10_000
+	maxYAMLDepth = 64
+)
+
 // yamlNodeToValue preserves ISO date scalars verbatim as strings (unlike yaml.Unmarshal into any,
-// which converts YYYY-MM-DD into time.Time).
-func yamlNodeToValue(node *yaml.Node) any {
+// which converts YYYY-MM-DD into time.Time), while guarding against alias cycles, exponential
+// alias expansion, duplicate keys, and properly resolving YAML merge ("<<") keys.
+func yamlNodeToValue(node *yaml.Node, inFlight map[*yaml.Node]bool, budget *int, depth int) (any, error) {
 	if node == nil {
-		return nil
+		return nil, nil
 	}
-	if node.Kind == yaml.AliasNode && node.Alias != nil {
-		return yamlNodeToValue(node.Alias)
+	if depth > maxYAMLDepth {
+		return nil, fmt.Errorf("YAML nesting exceeds maximum depth %d", maxYAMLDepth)
+	}
+	*budget++
+	if *budget > maxYAMLNodes {
+		return nil, fmt.Errorf("YAML expansion exceeds maximum node limit %d", maxYAMLNodes)
+	}
+	if node.Kind == yaml.AliasNode {
+		if node.Alias == nil {
+			return nil, nil
+		}
+		if inFlight[node.Alias] {
+			return nil, fmt.Errorf("cyclic YAML alias %q", node.Value)
+		}
+		inFlight[node.Alias] = true
+		val, err := yamlNodeToValue(node.Alias, inFlight, budget, depth+1)
+		delete(inFlight, node.Alias)
+		return val, err
 	}
 	switch node.Kind {
 	case yaml.MappingNode:
 		m := make(map[string]any, len(node.Content)/2)
+		explicit := make(map[string]bool, len(node.Content)/2)
+		var merges []map[string]any
+
 		for i := 0; i+1 < len(node.Content); i += 2 {
-			k := scalarToString(yamlNodeToValue(node.Content[i]))
-			if k == "" {
-				k = node.Content[i].Value
+			keyNode := node.Content[i]
+			valNode := node.Content[i+1]
+
+			if keyNode.Kind == yaml.ScalarNode && keyNode.Tag == "!!merge" {
+				mergedVal, err := yamlNodeToValue(valNode, inFlight, budget, depth+1)
+				if err != nil {
+					return nil, err
+				}
+				switch mv := mergedVal.(type) {
+				case map[string]any:
+					merges = append(merges, mv)
+				case []any:
+					for _, elem := range mv {
+						em, ok := elem.(map[string]any)
+						if !ok {
+							return nil, fmt.Errorf("YAML merge sequence element must be a mapping")
+						}
+						merges = append(merges, em)
+					}
+				case nil:
+				default:
+					return nil, fmt.Errorf("YAML merge value must be a mapping or sequence of mappings")
+				}
+				continue
 			}
-			m[k] = yamlNodeToValue(node.Content[i+1])
+
+			keyVal, err := yamlNodeToValue(keyNode, inFlight, budget, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			k := scalarToString(keyVal)
+			if k == "" {
+				k = keyNode.Value
+			}
+			if explicit[k] {
+				return nil, fmt.Errorf("duplicate YAML key %q", k)
+			}
+			v, err := yamlNodeToValue(valNode, inFlight, budget, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			explicit[k] = true
+			m[k] = v
 		}
-		return m
+		// Apply merged mappings in order; earlier merges and explicit keys take precedence.
+		for _, mm := range merges {
+			for k, v := range mm {
+				if _, exists := m[k]; !exists {
+					m[k] = v
+				}
+			}
+		}
+		return m, nil
 	case yaml.SequenceNode:
 		arr := make([]any, 0, len(node.Content))
 		for _, item := range node.Content {
-			arr = append(arr, yamlNodeToValue(item))
+			v, err := yamlNodeToValue(item, inFlight, budget, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			arr = append(arr, v)
 		}
-		return arr
+		return arr, nil
 	case yaml.ScalarNode:
 		switch node.Tag {
 		case "!!null":
-			return nil
+			return nil, nil
 		case "!!bool":
 			b, err := strconv.ParseBool(strings.ToLower(node.Value))
 			if err == nil {
-				return b
+				return b, nil
 			}
-			return node.Value
+			return node.Value, nil
 		case "!!int":
 			if i, err := strconv.ParseInt(node.Value, 0, 64); err == nil {
-				return i
+				return i, nil
 			}
-			return node.Value
+			return node.Value, nil
 		case "!!float":
 			if f, err := strconv.ParseFloat(node.Value, 64); err == nil {
-				return f
+				return f, nil
 			}
-			return node.Value
+			return node.Value, nil
 		default:
 			// Includes !!str and !!timestamp: preserve verbatim string!
-			return node.Value
+			return node.Value, nil
 		}
 	default:
-		return nil
+		return nil, nil
 	}
 }
 
@@ -349,24 +438,44 @@ func scalarToString(v any) string {
 	}
 }
 
-func takeOptionalBool(m map[string]any, key string) (bool, bool) {
+func takeOptionalBool(sourceName string, m map[string]any, key string) (bool, bool, error) {
 	val, ok := m[key]
 	if !ok {
-		return false, false
+		return false, false, nil
 	}
 	delete(m, key)
+	if val == nil {
+		return false, false, nil
+	}
 	switch b := val.(type) {
 	case bool:
-		return b, true
+		return b, true, nil
+	case int64:
+		if b == 1 {
+			return true, true, nil
+		}
+		if b == 0 {
+			return false, true, nil
+		}
+	case int:
+		if b == 1 {
+			return true, true, nil
+		}
+		if b == 0 {
+			return false, true, nil
+		}
 	case string:
 		switch strings.ToLower(strings.TrimSpace(b)) {
 		case "true", "yes", "1":
-			return true, true
+			return true, true, nil
 		case "false", "no", "0":
-			return false, true
+			return false, true, nil
 		}
 	}
-	return false, false
+	return false, false, &Error{
+		Kind:    ErrKindInvalidFrontmatter,
+		Message: fmt.Sprintf("invalid boolean value %v for field %q in %q", val, key, sourceName),
+	}
 }
 
 func takeTags(m map[string]any) []string {

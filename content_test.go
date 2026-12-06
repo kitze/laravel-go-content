@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -411,4 +413,187 @@ func TestLaravelPackageProdDraftExclusionAndFeedRoutes(t *testing.T) {
 		t.Fatalf("Atom Content-Type = %q", ct)
 	}
 	assertValidXML(t, atomRec.Body.String())
+}
+
+func TestFrontmatterSecurityAliasesMergeAndFailClosedBools(t *testing.T) {
+	t.Parallel()
+
+	// 1. Cyclic YAML alias must fail cleanly with ErrInvalidFrontmatter (no stack overflow).
+	_, err := content.ParseDocument("cycle.md", "---\ntitle: Crash\npayload: &loop [*loop]\n---\nBody")
+	if !errors.Is(err, content.ErrInvalidFrontmatter) {
+		t.Fatalf("cyclic alias err=%v, want ErrInvalidFrontmatter", err)
+	}
+
+	// 2. Exponential YAML alias bomb must hit node budget with ErrInvalidFrontmatter.
+	bomb := "---\ntitle: Bomb\n" +
+		"a: &a [x,x,x,x,x,x,x,x,x,x]\n" +
+		"b: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a,*a]\n" +
+		"c: &c [*b,*b,*b,*b,*b,*b,*b,*b,*b,*b]\n" +
+		"d: &d [*c,*c,*c,*c,*c,*c,*c,*c,*c,*c]\n" +
+		"e: &e [*d,*d,*d,*d,*d,*d,*d,*d,*d,*d]\n" +
+		"---\nBody"
+	_, err = content.ParseDocument("bomb.md", bomb)
+	if !errors.Is(err, content.ErrInvalidFrontmatter) {
+		t.Fatalf("alias bomb err=%v, want ErrInvalidFrontmatter", err)
+	}
+
+	// 3. Numeric draft: 1 and published: 0 must mark document as draft (never fail open).
+	doc1, err := content.ParseDocument("d1.md", "---\ntitle: D1\ndraft: 1\n---\nSecret")
+	if err != nil || !doc1.Draft {
+		t.Fatalf("draft: 1 expected Draft=true, got (%+v, %v)", doc1, err)
+	}
+	doc2, err := content.ParseDocument("d2.md", "---\ntitle: D2\npublished: 0\n---\nSecret")
+	if err != nil || !doc2.Draft {
+		t.Fatalf("published: 0 expected Draft=true, got (%+v, %v)", doc2, err)
+	}
+
+	// 4. YAML merge key (<<: *defaults) must apply merged draft: true.
+	doc3, err := content.ParseDocument("d3.md", "---\ntitle: D3\ndefaults: &defaults\n  draft: true\n<<: *defaults\n---\nSecret")
+	if err != nil || !doc3.Draft {
+		t.Fatalf("YAML merge draft: true expected Draft=true, got (%+v, %v)", doc3, err)
+	}
+
+	// 5. Duplicate keys and invalid boolean strings must fail closed with ErrInvalidFrontmatter.
+	if _, err := content.ParseDocument("dup.md", "---\ntitle: Dup\ndraft: true\ndraft: false\n---\nSecret"); !errors.Is(err, content.ErrInvalidFrontmatter) {
+		t.Fatalf("duplicate key err=%v, want ErrInvalidFrontmatter", err)
+	}
+	if _, err := content.ParseDocument("badbool.md", "---\ntitle: Bad\ndraft: maybe\n---\nSecret"); !errors.Is(err, content.ErrInvalidFrontmatter) {
+		t.Fatalf("invalid bool err=%v, want ErrInvalidFrontmatter", err)
+	}
+}
+
+func TestExcerptUnicodeCaseFoldAndDeduplicateID(t *testing.T) {
+	t.Parallel()
+
+	// Expanding (Ⱥ 2->3 bytes) and shrinking (ẞ 3->2, İ 2->1) runes before <!-- more --> must not panic or corrupt UTF-8.
+	for _, tc := range []struct {
+		name string
+		md   string
+		want string
+	}{
+		{"expanding", "\u023A<!-- more -->After", "\u023A"},
+		{"shrinking-sharp-s", "ẞ hello<!-- more -->After", "ẞ hello"},
+		{"shrinking-turkish-i", "İstanbul<!-- more -->After", "İstanbul"},
+	} {
+		out, err := content.RenderMarkdown(tc.md, content.DefaultRenderOptions())
+		if err != nil {
+			t.Fatalf("%s: RenderMarkdown error: %v", tc.name, err)
+		}
+		if out.Excerpt != tc.want {
+			t.Fatalf("%s: excerpt = %q, want %q", tc.name, out.Excerpt, tc.want)
+		}
+		if strings.Contains(out.HTML, "more") || strings.Contains(out.HTML, "\uFFFD") {
+			t.Fatalf("%s: corrupted HTML: %q", tc.name, out.HTML)
+		}
+	}
+
+	// Heading ID deduplication must never emit duplicate IDs in either order.
+	res1, err := content.RenderMarkdown("## A\n\n## A\n\n## A-2\n", content.DefaultRenderOptions())
+	if err != nil {
+		t.Fatalf("RenderMarkdown headings1: %v", err)
+	}
+	if len(res1.TOC) != 3 || res1.TOC[0].ID != "a" || res1.TOC[1].ID != "a-2" || res1.TOC[2].ID != "a-2-2" {
+		t.Fatalf("unexpected TOC1: %+v", res1.TOC)
+	}
+	res2, err := content.RenderMarkdown("## B\n\n## B-2\n\n## B\n", content.DefaultRenderOptions())
+	if err != nil {
+		t.Fatalf("RenderMarkdown headings2: %v", err)
+	}
+	if len(res2.TOC) != 3 || res2.TOC[0].ID != "b" || res2.TOC[1].ID != "b-2" || res2.TOC[2].ID != "b-3" {
+		t.Fatalf("unexpected TOC2: %+v", res2.TOC)
+	}
+}
+
+func TestLoadDirSymlinkCycleAndEscape(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "hello.md"), []byte("---\ntitle: Hello\n---\nHi"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(".", filepath.Join(dir, "loop")); err != nil {
+		t.Fatal(err)
+	}
+	col, err := content.LoadDir(dir)
+	if err != nil {
+		t.Fatalf("LoadDir with in-root symlink loop failed: %v", err)
+	}
+	if col.Len() != 1 {
+		t.Fatalf("expected 1 document with symlink loop broken, got %d", col.Len())
+	}
+
+	// Escaping symlink must still be rejected with ErrPathEscape.
+	secretFile := filepath.Join(outside, "secret.md")
+	if err := os.WriteFile(secretFile, []byte("---\ntitle: Secret\n---\nNo"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secretFile, filepath.Join(dir, "escape.md")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := content.LoadDir(dir); !errors.Is(err, content.ErrPathEscape) {
+		t.Fatalf("escaping symlink err=%v, want ErrPathEscape", err)
+	}
+}
+
+func TestBrowseUnknownFilterTimestampsURLEscapingAndFeedAuthors(t *testing.T) {
+	t.Parallel()
+
+	col, err := content.LoadEmbedded([]content.EmbeddedEntry{
+		{SourcePath: "early.md", Content: "---\ntitle: Early UTC\nslug: early\ndate: 2026-01-01T01:00:00Z\ntags: [Go]\ncategory: dev\n---\nBody"},
+		{SourcePath: "later.md", Content: "---\ntitle: Later Offset\nslug: later\ndate: 2026-01-01T00:30:00-02:00\ntags: [Go]\ncategory: dev\nauthor: Jane Doe\n---\nBody"},
+		{SourcePath: "pct.md", Content: "---\ntitle: Percent\nslug: \"100%\"\ndate: 2025-12-31\nauthor: jane@example.com\n---\nBody"},
+	})
+	if err != nil {
+		t.Fatalf("LoadEmbedded: %v", err)
+	}
+
+	// 1. Chronological ordering across timezone offsets: 00:30-02:00 (02:30Z) is NEWER than 01:00Z.
+	pub := col.Published()
+	if pub[0].Slug != "later" || pub[1].Slug != "early" {
+		t.Fatalf("unexpected chronological order: %q, %q", pub[0].Slug, pub[1].Slug)
+	}
+	// PublishedAsOf(01:00Z) must NOT prematurely include 00:30-02:00 (02:30Z).
+	asOf := col.PublishedAsOf("2026-01-01T01:00:00Z")
+	if len(asOf) != 2 || asOf[0].Slug != "early" {
+		t.Fatalf("PublishedAsOf leaked future offset post: %+v", asOf)
+	}
+
+	// 2. Unknown tag or category in Browse returns 0 items, not full collection.
+	brTag := col.Browse(content.BrowseQuery{Tag: "does-not-exist"})
+	if len(brTag.Items) != 0 || brTag.Total != 0 || len(brTag.Tags) == 0 {
+		t.Fatalf("unknown tag should yield 0 items with facets preserved: %+v", brTag)
+	}
+	brCat := col.Browse(content.BrowseQuery{Category: "missing"})
+	if len(brCat.Items) != 0 || brCat.Total != 0 {
+		t.Fatalf("unknown category should yield 0 items: %+v", brCat)
+	}
+
+	// 3. Search deduplicates/caps repetitive terms cleanly.
+	hits := col.Search(strings.Repeat("body ", 10000))
+	if len(hits) != 3 {
+		t.Fatalf("expected 3 hits for capped repetitive search, got %d", len(hits))
+	}
+
+	// 4. RSS uses <dc:creator> for display names, <author> for email, escapes % in slug URLs; Atom emits fallback feed author.
+	feedCfg := content.DefaultFeedConfig("My Blog", "https://example.com", "/blog", "https://example.com/rss.xml", "Desc")
+	rss, err := col.ToRSS(feedCfg)
+	if err != nil {
+		t.Fatalf("ToRSS: %v", err)
+	}
+	assertValidXML(t, rss)
+	if !strings.Contains(rss, "<dc:creator>Jane Doe</dc:creator>") ||
+		!strings.Contains(rss, "<author>jane@example.com</author>") ||
+		!strings.Contains(rss, "https://example.com/blog/100%25") {
+		t.Fatalf("unexpected RSS output:\n%s", rss)
+	}
+	atomCfg := content.DefaultFeedConfig("My Blog", "https://example.com", "/blog", "https://example.com/atom.xml", "Desc")
+	atom, err := col.ToAtom(atomCfg)
+	if err != nil {
+		t.Fatalf("ToAtom: %v", err)
+	}
+	assertValidXML(t, atom)
+	if !strings.Contains(atom, "<author>\n    <name>My Blog</name>\n  </author>") {
+		t.Fatalf("Atom missing fallback feed author when entry omits author:\n%s", atom)
+	}
 }

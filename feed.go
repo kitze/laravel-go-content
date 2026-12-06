@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/http"
+	stdmail "net/mail"
 	"strings"
 	"time"
 
@@ -68,7 +69,7 @@ func RenderRSS(documents []*Document, cfg FeedConfig) (string, error) {
 	var xml strings.Builder
 	xml.Grow(4096)
 	xml.WriteString("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
-	xml.WriteString("<rss version=\"2.0\" xmlns:atom=\"http://www.w3.org/2005/Atom\" xmlns:content=\"http://purl.org/rss/1.0/modules/content/\">\n")
+	xml.WriteString("<rss version=\"2.0\" xmlns:atom=\"http://www.w3.org/2005/Atom\" xmlns:content=\"http://purl.org/rss/1.0/modules/content/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\n")
 	xml.WriteString("  <channel>\n")
 	fmt.Fprintf(&xml, "    <title>%s</title>\n", EscapeXML(cfg.Title))
 	fmt.Fprintf(&xml, "    <link>%s</link>\n", EscapeXML(channelLink))
@@ -98,7 +99,11 @@ func RenderRSS(documents []*Document, cfg FeedConfig) (string, error) {
 			author = strings.TrimSpace(cfg.DefaultAuthor)
 		}
 		if author != "" {
-			fmt.Fprintf(&xml, "      <author>%s</author>\n", EscapeXML(author))
+			if _, err := stdmail.ParseAddress(author); err == nil {
+				fmt.Fprintf(&xml, "      <author>%s</author>\n", EscapeXML(author))
+			} else {
+				fmt.Fprintf(&xml, "      <dc:creator>%s</dc:creator>\n", EscapeXML(author))
+			}
 		}
 		if doc.Category != "" {
 			fmt.Fprintf(&xml, "      <category>%s</category>\n", EscapeXML(doc.Category))
@@ -150,9 +155,22 @@ func RenderAtom(documents []*Document, cfg FeedConfig) (string, error) {
 	fmt.Fprintf(&xml, "  <updated>%s</updated>\n", EscapeXML(feedUpdated))
 	fmt.Fprintf(&xml, "  <link href=\"%s\" rel=\"self\" type=\"application/atom+xml\"/>\n", EscapeXML(feedURL))
 	fmt.Fprintf(&xml, "  <link href=\"%s\" rel=\"alternate\" type=\"text/html\"/>\n", EscapeXML(channelLink))
-	if author := strings.TrimSpace(cfg.DefaultAuthor); author != "" {
+	feedAuthor := strings.TrimSpace(cfg.DefaultAuthor)
+	if feedAuthor == "" {
+		// RFC 4287 §4.1.1: feed must carry an author if any entry omits one.
+		for _, doc := range items {
+			if strings.TrimSpace(doc.Author) == "" {
+				feedAuthor = strings.TrimSpace(cfg.Title)
+				if feedAuthor == "" {
+					feedAuthor = "Unknown"
+				}
+				break
+			}
+		}
+	}
+	if feedAuthor != "" {
 		xml.WriteString("  <author>\n")
-		fmt.Fprintf(&xml, "    <name>%s</name>\n", EscapeXML(author))
+		fmt.Fprintf(&xml, "    <name>%s</name>\n", EscapeXML(feedAuthor))
 		xml.WriteString("  </author>\n")
 	}
 	if cp := strings.TrimSpace(cfg.Copyright); cp != "" {

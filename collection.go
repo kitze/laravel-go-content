@@ -7,8 +7,10 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+	"time"
 	"unicode"
 
 	"go.laravel.com/head"
@@ -131,11 +133,67 @@ func (d *Document) LastModified() string {
 // ToSummary builds a lightweight Summary without Markdown or HTML.
 func (d *Document) ToSummary() Summary {
 	return Summary{
-		Frontmatter:        d.Frontmatter,
+		Frontmatter:        cloneFrontmatter(d.Frontmatter),
 		Excerpt:            d.Excerpt,
 		WordCount:          d.WordCount,
 		ReadingTimeMinutes: d.ReadingTimeMinutes,
 	}
+}
+
+func cloneValue(v any) any {
+	switch val := v.(type) {
+	case map[string]any:
+		if val == nil {
+			return nil
+		}
+		out := make(map[string]any, len(val))
+		for k, elem := range val {
+			out[k] = cloneValue(elem)
+		}
+		return out
+	case []any:
+		if val == nil {
+			return nil
+		}
+		out := make([]any, len(val))
+		for i, elem := range val {
+			out[i] = cloneValue(elem)
+		}
+		return out
+	case []string:
+		return slices.Clone(val)
+	default:
+		return v
+	}
+}
+
+func cloneFrontmatter(fm Frontmatter) Frontmatter {
+	fm.Tags = slices.Clone(fm.Tags)
+	if fm.Extra != nil {
+		fm.Extra = cloneValue(fm.Extra).(map[string]any)
+	}
+	return fm
+}
+
+func cloneDocument(doc *Document) *Document {
+	if doc == nil {
+		return nil
+	}
+	cp := *doc
+	cp.Frontmatter = cloneFrontmatter(doc.Frontmatter)
+	cp.TOC = slices.Clone(doc.TOC)
+	return &cp
+}
+
+func cloneDocuments(docs []*Document) []*Document {
+	if docs == nil {
+		return nil
+	}
+	out := make([]*Document, len(docs))
+	for i, doc := range docs {
+		out[i] = cloneDocument(doc)
+	}
+	return out
 }
 
 // Head builds SEO and OpenGraph go.laravel.com/head.Head metadata for this document.
@@ -407,46 +465,83 @@ func LoadDir(dir string, opts ...RenderOptions) (*Collection, error) {
 }
 
 // FromDocuments indexes and sorts pre-parsed documents newest-first (date DESC, undated last, slug ASC)
-// and rejects duplicate slugs.
+// and rejects nil documents, invalid slugs, and duplicate slugs.
 func FromDocuments(docs []*Document) (*Collection, error) {
-	sorted := make([]*Document, len(docs))
-	copy(sorted, docs)
+	type sortEntry struct {
+		doc       *Document
+		dateClass int // 0 = valid timestamp, 1 = non-empty invalid date, 2 = undated
+		ts        time.Time
+		rawDate   string
+	}
 
-	sort.Slice(sorted, func(i, j int) bool {
-		da := sorted[i].Date
-		db := sorted[j].Date
-		switch {
-		case da != "" && db != "":
-			ta, oka := parseContentTimestamp(da)
-			tb, okb := parseContentTimestamp(db)
-			if oka && okb {
-				if !ta.Equal(tb) {
-					return ta.After(tb)
-				}
-				return sorted[i].Slug < sorted[j].Slug
+	entries := make([]sortEntry, len(docs))
+	for i, doc := range docs {
+		if doc == nil {
+			return nil, &Error{
+				Kind:    ErrKindInvalidConfig,
+				Message: fmt.Sprintf("nil document at index %d", i),
 			}
-			if db != da {
-				return db < da
-			}
-			return sorted[i].Slug < sorted[j].Slug
-		case da != "" && db == "":
-			return true
-		case da == "" && db != "":
-			return false
-		default:
-			return sorted[i].Slug < sorted[j].Slug
 		}
+		slug, err := ValidateSlug(doc.SourcePath, doc.Slug)
+		if err != nil {
+			return nil, err
+		}
+		cloned := cloneDocument(doc)
+		cloned.Slug = slug
+		if cloned.plainText == "" && strings.TrimSpace(cloned.Markdown) != "" {
+			rendered, err := RenderMarkdown(cloned.Markdown, DefaultRenderOptions())
+			if err != nil {
+				return nil, err
+			}
+			cloned.plainText = rendered.PlainText
+		}
+
+		rawDate := strings.TrimSpace(cloned.Date)
+		entry := sortEntry{doc: cloned, rawDate: rawDate}
+		switch {
+		case rawDate == "":
+			entry.dateClass = 2
+		default:
+			if ts, ok := parseContentTimestamp(rawDate); ok {
+				entry.dateClass = 0
+				entry.ts = ts
+			} else {
+				entry.dateClass = 1
+			}
+		}
+		entries[i] = entry
+	}
+
+	sort.Slice(entries, func(i, j int) bool {
+		a, b := entries[i], entries[j]
+		if a.dateClass != b.dateClass {
+			return a.dateClass < b.dateClass
+		}
+		switch a.dateClass {
+		case 0:
+			if !a.ts.Equal(b.ts) {
+				return a.ts.After(b.ts)
+			}
+		case 1:
+			if a.rawDate != b.rawDate {
+				return a.rawDate > b.rawDate
+			}
+		}
+		return a.doc.Slug < b.doc.Slug
 	})
 
-	bySlug := make(map[string]int, len(sorted))
-	searchIdx := make(map[*Document]docSearchIndex, len(sorted))
-	for i, doc := range sorted {
+	sorted := make([]*Document, len(entries))
+	bySlug := make(map[string]int, len(entries))
+	searchIdx := make(map[*Document]docSearchIndex, len(entries))
+	for i, entry := range entries {
+		doc := entry.doc
 		if _, exists := bySlug[doc.Slug]; exists {
 			return nil, &Error{
 				Kind:    ErrKindDuplicateSlug,
 				Message: fmt.Sprintf("duplicate content slug %q", doc.Slug),
 			}
 		}
+		sorted[i] = doc
 		bySlug[doc.Slug] = i
 		searchIdx[doc] = buildSearchIndex(doc)
 	}
@@ -459,15 +554,7 @@ func (c *Collection) Len() int { return len(c.documents) }
 // IsEmpty reports whether the collection contains zero documents.
 func (c *Collection) IsEmpty() bool { return len(c.documents) == 0 }
 
-// All returns all documents (including drafts) sorted newest-first.
-func (c *Collection) All() []*Document {
-	out := make([]*Document, len(c.documents))
-	copy(out, c.documents)
-	return out
-}
-
-// Published returns published (!Draft) documents sorted newest-first.
-func (c *Collection) Published() []*Document {
+func (c *Collection) publishedInternal() []*Document {
 	out := make([]*Document, 0, len(c.documents))
 	for _, doc := range c.documents {
 		if doc.IsPublished() {
@@ -475,6 +562,32 @@ func (c *Collection) Published() []*Document {
 		}
 	}
 	return out
+}
+
+func (c *Collection) visibleInternal(includeDrafts bool) []*Document {
+	if includeDrafts {
+		return c.documents
+	}
+	return c.publishedInternal()
+}
+
+func (c *Collection) getInternal(slug string) (*Document, bool) {
+	key := strings.Trim(strings.TrimSpace(slug), "/")
+	idx, ok := c.bySlug[key]
+	if !ok {
+		return nil, false
+	}
+	return c.documents[idx], true
+}
+
+// All returns all documents (including drafts) sorted newest-first.
+func (c *Collection) All() []*Document {
+	return cloneDocuments(c.documents)
+}
+
+// Published returns published (!Draft) documents sorted newest-first.
+func (c *Collection) Published() []*Document {
+	return cloneDocuments(c.publishedInternal())
 }
 
 // Visible returns All() when includeDrafts is true, or Published() when false.
@@ -493,20 +606,18 @@ func (c *Collection) PublishedAsOf(asOfISO string) []*Document {
 		if !doc.IsPublished() {
 			continue
 		}
-		if doc.Date == "" {
-			out = append(out, doc)
+		if strings.TrimSpace(doc.Date) == "" {
+			out = append(out, cloneDocument(doc))
 			continue
 		}
 		if hasAsOfTS {
-			if docTS, ok := parseContentTimestamp(doc.Date); ok {
-				if !docTS.After(asOfTS) {
-					out = append(out, doc)
-				}
-				continue
+			if docTS, ok := parseContentTimestamp(doc.Date); ok && !docTS.After(asOfTS) {
+				out = append(out, cloneDocument(doc))
 			}
+			continue
 		}
 		if doc.Date <= asOfISO {
-			out = append(out, doc)
+			out = append(out, cloneDocument(doc))
 		}
 	}
 	return out
@@ -517,7 +628,7 @@ func (c *Collection) Drafts() []*Document {
 	var out []*Document
 	for _, doc := range c.documents {
 		if doc.Draft {
-			out = append(out, doc)
+			out = append(out, cloneDocument(doc))
 		}
 	}
 	return out
@@ -525,38 +636,34 @@ func (c *Collection) Drafts() []*Document {
 
 // Get looks up any document (including drafts) by canonical slug.
 func (c *Collection) Get(slug string) (*Document, bool) {
-	key := strings.Trim(strings.TrimSpace(slug), "/")
-	idx, ok := c.bySlug[key]
+	doc, ok := c.getInternal(slug)
 	if !ok {
 		return nil, false
 	}
-	return c.documents[idx], true
+	return cloneDocument(doc), true
 }
 
 // GetPublished looks up a published document by canonical slug (returns false for drafts).
 func (c *Collection) GetPublished(slug string) (*Document, bool) {
-	doc, ok := c.Get(slug)
+	doc, ok := c.getInternal(slug)
 	if !ok || !doc.IsPublished() {
 		return nil, false
 	}
-	return doc, true
+	return cloneDocument(doc), true
 }
 
-// ByTag returns published documents matching tag (case-insensitive or by tag slug).
+// ByTag returns published documents matching tag (case-insensitive display name or deterministic tag slug).
 func (c *Collection) ByTag(tag string) []*Document {
-	needle := strings.TrimSpace(tag)
-	if needle == "" {
+	published := c.publishedInternal()
+	activeTag := resolveTagFacet(tagsForDocs(published), tag)
+	if activeTag == "" {
 		return nil
 	}
-	needleSlug := Slugify(needle)
 	var out []*Document
-	for _, doc := range c.documents {
-		if !doc.IsPublished() {
-			continue
-		}
+	for _, doc := range published {
 		for _, t := range doc.Tags {
-			if strings.EqualFold(t, needle) || Slugify(t) == needleSlug {
-				out = append(out, doc)
+			if strings.EqualFold(t, activeTag) {
+				out = append(out, cloneDocument(doc))
 				break
 			}
 		}
@@ -564,18 +671,17 @@ func (c *Collection) ByTag(tag string) []*Document {
 	return out
 }
 
-// ByCategory returns published documents matching category (case-insensitive or by category slug).
+// ByCategory returns published documents matching category (case-insensitive display name or deterministic category slug).
 func (c *Collection) ByCategory(category string) []*Document {
-	needle := strings.TrimSpace(category)
-	if needle == "" {
+	published := c.publishedInternal()
+	activeCat := resolveCategoryFacet(categoriesForDocs(published), category)
+	if activeCat == "" {
 		return nil
 	}
-	needleSlug := Slugify(needle)
 	var out []*Document
-	for _, doc := range c.documents {
-		if doc.IsPublished() && doc.Category != "" &&
-			(strings.EqualFold(doc.Category, needle) || Slugify(doc.Category) == needleSlug) {
-			out = append(out, doc)
+	for _, doc := range published {
+		if doc.Category != "" && strings.EqualFold(doc.Category, activeCat) {
+			out = append(out, cloneDocument(doc))
 		}
 	}
 	return out
@@ -583,12 +689,12 @@ func (c *Collection) ByCategory(category string) []*Document {
 
 // Tags returns all tags across published documents with post counts sorted alphabetically.
 func (c *Collection) Tags() []TagCount {
-	return tagsForDocs(c.Published())
+	return tagsForDocs(c.publishedInternal())
 }
 
 // Categories returns all categories across published documents with post counts sorted alphabetically.
 func (c *Collection) Categories() []CategoryCount {
-	return categoriesForDocs(c.Published())
+	return categoriesForDocs(c.publishedInternal())
 }
 
 // Search performs case-insensitive multi-term AND search across published documents,
@@ -600,9 +706,9 @@ func (c *Collection) Search(query string) []*Document {
 // SearchWithDrafts runs weighted multi-term search optionally including drafts.
 func (c *Collection) SearchWithDrafts(query string, includeDrafts bool) []*Document {
 	terms := tokenizeQuery(query)
-	base := c.Visible(includeDrafts)
+	base := c.visibleInternal(includeDrafts)
 	if len(terms) == 0 {
-		return base
+		return cloneDocuments(base)
 	}
 
 	type scoredDoc struct {
@@ -625,45 +731,29 @@ func (c *Collection) SearchWithDrafts(query string, includeDrafts bool) []*Docum
 
 	out := make([]*Document, len(scored))
 	for i, s := range scored {
-		out[i] = s.doc
+		out[i] = cloneDocument(s.doc)
 	}
 	return out
 }
 
 // Paginate paginates published documents (1-indexed page clamped to 1..=PageCount).
 func (c *Collection) Paginate(page, perPage int) Page[*Document] {
-	return paginateSlice(c.Published(), page, perPage)
+	pg := paginateSlice(c.publishedInternal(), page, perPage)
+	pg.Items = cloneDocuments(pg.Items)
+	return pg
 }
 
 // Browse combines tag/category filtering, weighted full-text search, facets, and pagination.
 func (c *Collection) Browse(query BrowseQuery) BrowseResult[*Document] {
-	base := c.Visible(query.IncludeDrafts)
+	base := c.visibleInternal(query.IncludeDrafts)
 	tags := tagsForDocs(base)
 	categories := categoriesForDocs(base)
 
 	tagNeedle := strings.TrimSpace(query.Tag)
-	var activeTag string
-	if tagNeedle != "" {
-		ns := Slugify(tagNeedle)
-		for _, t := range tags {
-			if strings.EqualFold(t.Tag, tagNeedle) || t.Slug == ns {
-				activeTag = t.Tag
-				break
-			}
-		}
-	}
+	activeTag := resolveTagFacet(tags, tagNeedle)
 
 	catNeedle := strings.TrimSpace(query.Category)
-	var activeCat string
-	if catNeedle != "" {
-		ns := Slugify(catNeedle)
-		for _, cat := range categories {
-			if strings.EqualFold(cat.Category, catNeedle) || cat.Slug == ns {
-				activeCat = cat.Category
-				break
-			}
-		}
-	}
+	activeCat := resolveCategoryFacet(categories, catNeedle)
 
 	searchTrimmed := strings.TrimSpace(query.Search)
 	terms := tokenizeQuery(searchTrimmed)
@@ -724,7 +814,7 @@ func (c *Collection) Browse(query BrowseQuery) BrowseResult[*Document] {
 	pg := paginateSlice(docs, pageNum, perPage)
 
 	return BrowseResult[*Document]{
-		Items:          pg.Items,
+		Items:          cloneDocuments(pg.Items),
 		Page:           pg.Page,
 		PerPage:        pg.PerPage,
 		PageCount:      pg.PageCount,
@@ -739,16 +829,16 @@ func (c *Collection) Browse(query BrowseQuery) BrowseResult[*Document] {
 
 // Adjacent returns the previous (older) and next (newer) published documents around slug.
 func (c *Collection) Adjacent(slug string) AdjacentDocuments {
-	published := c.Published()
+	published := c.publishedInternal()
 	key := strings.Trim(strings.TrimSpace(slug), "/")
 	for pos, doc := range published {
 		if doc.Slug == key {
 			var adj AdjacentDocuments
 			if pos > 0 {
-				adj.Next = published[pos-1]
+				adj.Next = cloneDocument(published[pos-1])
 			}
 			if pos+1 < len(published) {
-				adj.Previous = published[pos+1]
+				adj.Previous = cloneDocument(published[pos+1])
 			}
 			return adj
 		}
@@ -761,7 +851,7 @@ func (c *Collection) Related(slug string, limit int) []*Document {
 	if limit <= 0 {
 		return nil
 	}
-	target, ok := c.Get(slug)
+	target, ok := c.getInternal(slug)
 	if !ok {
 		return nil
 	}
@@ -805,7 +895,7 @@ func (c *Collection) Related(slug string, limit int) []*Document {
 	}
 	out := make([]*Document, len(scored))
 	for i, s := range scored {
-		out[i] = s.doc
+		out[i] = cloneDocument(s.doc)
 	}
 	return out
 }
@@ -817,7 +907,7 @@ func (c *Collection) SitemapEntries(siteURL, basePath string) ([]SitemapEntry, e
 		return nil, err
 	}
 	prefix := normalizeBasePath(basePath)
-	published := c.Published()
+	published := c.publishedInternal()
 	out := make([]SitemapEntry, 0, len(published))
 	for _, doc := range published {
 		var img string
@@ -828,9 +918,19 @@ func (c *Collection) SitemapEntries(siteURL, basePath string) ([]SitemapEntry, e
 				img = strings.TrimRight(base, "/") + "/" + strings.TrimLeft(doc.Cover, "/")
 			}
 		}
+		lastMod := ""
+		if rawMod := strings.TrimSpace(doc.LastModified()); rawMod != "" {
+			if ts, ok := parseContentTimestamp(rawMod); ok {
+				if len(rawMod) == len("2006-01-02") {
+					lastMod = ts.Format("2006-01-02")
+				} else {
+					lastMod = ts.UTC().Format(time.RFC3339)
+				}
+			}
+		}
 		out = append(out, SitemapEntry{
 			Loc:        joinURL(base, prefix, doc.Slug),
-			LastMod:    doc.LastModified(),
+			LastMod:    lastMod,
 			ChangeFreq: "weekly",
 			Priority:   0.7,
 			Image:      img,
@@ -865,10 +965,15 @@ func tagsForDocs(docs []*Document) []TagCount {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+	usedSlugs := make(map[string]int, len(keys))
 	out := make([]TagCount, 0, len(keys))
 	for _, k := range keys {
 		e := counts[k]
-		out = append(out, TagCount{Tag: e.display, Slug: Slugify(e.display), Count: e.count})
+		slug := ""
+		if base := Slugify(e.display); base != "" {
+			slug = deduplicateID(base, usedSlugs)
+		}
+		out = append(out, TagCount{Tag: e.display, Slug: slug, Count: e.count})
 	}
 	return out
 }
@@ -895,12 +1000,61 @@ func categoriesForDocs(docs []*Document) []CategoryCount {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+	usedSlugs := make(map[string]int, len(keys))
 	out := make([]CategoryCount, 0, len(keys))
 	for _, k := range keys {
 		e := counts[k]
-		out = append(out, CategoryCount{Category: e.display, Slug: Slugify(e.display), Count: e.count})
+		slug := ""
+		if base := Slugify(e.display); base != "" {
+			slug = deduplicateID(base, usedSlugs)
+		}
+		out = append(out, CategoryCount{Category: e.display, Slug: slug, Count: e.count})
 	}
 	return out
+}
+
+func resolveTagFacet(tags []TagCount, raw string) string {
+	needle := strings.TrimSpace(raw)
+	if needle == "" {
+		return ""
+	}
+	for _, t := range tags {
+		if strings.EqualFold(t.Tag, needle) {
+			return t.Tag
+		}
+	}
+	needleSlug := Slugify(needle)
+	if needleSlug == "" {
+		return ""
+	}
+	for _, t := range tags {
+		if t.Slug != "" && t.Slug == needleSlug {
+			return t.Tag
+		}
+	}
+	return ""
+}
+
+func resolveCategoryFacet(categories []CategoryCount, raw string) string {
+	needle := strings.TrimSpace(raw)
+	if needle == "" {
+		return ""
+	}
+	for _, cat := range categories {
+		if strings.EqualFold(cat.Category, needle) {
+			return cat.Category
+		}
+	}
+	needleSlug := Slugify(needle)
+	if needleSlug == "" {
+		return ""
+	}
+	for _, cat := range categories {
+		if cat.Slug != "" && cat.Slug == needleSlug {
+			return cat.Category
+		}
+	}
+	return ""
 }
 
 const (
@@ -988,8 +1142,8 @@ func scoreIndexedDoc(idx docSearchIndex, terms []string) int {
 }
 
 func paginateSlice[T any](items []T, page, perPage int) Page[T] {
-	if perPage < 1 {
-		perPage = 1
+	if perPage <= 0 {
+		perPage = DefaultPostsPerPage
 	}
 	total := len(items)
 	pageCount := (total + perPage - 1) / perPage
@@ -1041,23 +1195,45 @@ func humanizeSlug(slug string) string {
 }
 
 func validateSiteURL(raw string) (string, error) {
+	u, err := parseBaseHTTPURL(raw, "site_url")
+	if err != nil {
+		return "", err
+	}
+	if u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+		return "", &Error{Kind: ErrKindInvalidConfig, Message: "site_url must not contain a query string or fragment"}
+	}
+	return strings.TrimRight(u.String(), "/"), nil
+}
+
+func validateFeedURL(raw string) (string, error) {
+	u, err := parseBaseHTTPURL(raw, "feed_url")
+	if err != nil {
+		return "", err
+	}
+	if u.Fragment != "" {
+		return "", &Error{Kind: ErrKindInvalidConfig, Message: "feed_url must not contain a fragment"}
+	}
+	return strings.TrimRight(u.String(), "/"), nil
+}
+
+func parseBaseHTTPURL(raw, field string) (*url.URL, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return "", &Error{Kind: ErrKindInvalidConfig, Message: "site_url must not be empty"}
+		return nil, &Error{Kind: ErrKindInvalidConfig, Message: field + " must not be empty"}
 	}
 	for _, r := range trimmed {
 		if unicode.IsControl(r) {
-			return "", &Error{Kind: ErrKindInvalidConfig, Message: "site_url must not contain control characters"}
+			return nil, &Error{Kind: ErrKindInvalidConfig, Message: field + " must not contain control characters"}
 		}
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return "", &Error{Kind: ErrKindInvalidConfig, Message: fmt.Sprintf("invalid site_url %q: must use http:// or https:// with host", trimmed)}
+		return nil, &Error{Kind: ErrKindInvalidConfig, Message: fmt.Sprintf("invalid %s %q: must use http:// or https:// with host", field, trimmed)}
 	}
 	if u.User != nil {
-		return "", &Error{Kind: ErrKindInvalidConfig, Message: "site_url must not embed credentials"}
+		return nil, &Error{Kind: ErrKindInvalidConfig, Message: field + " must not embed credentials"}
 	}
-	return strings.TrimRight(u.String(), "/"), nil
+	return u, nil
 }
 
 func normalizeBasePath(raw string) string {

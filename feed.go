@@ -42,12 +42,12 @@ func DefaultFeedConfig(title, siteURL, basePath, feedURL, description string) Fe
 
 // ToRSS generates a valid RSS 2.0 XML feed for published documents in c (drafts are always excluded).
 func (c *Collection) ToRSS(cfg FeedConfig) (string, error) {
-	return RenderRSS(c.Published(), cfg)
+	return RenderRSS(c.publishedInternal(), cfg)
 }
 
 // ToAtom generates a valid Atom 1.0 XML feed for published documents in c (drafts are always excluded).
 func (c *Collection) ToAtom(cfg FeedConfig) (string, error) {
-	return RenderAtom(c.Published(), cfg)
+	return RenderAtom(c.publishedInternal(), cfg)
 }
 
 // RenderRSS renders a valid, strictly escaped RSS 2.0 XML feed with RFC1123Z dates.
@@ -57,7 +57,7 @@ func RenderRSS(documents []*Document, cfg FeedConfig) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	feedURL, err := validateSiteURL(cfg.FeedURL)
+	feedURL, err := validateFeedURL(cfg.FeedURL)
 	if err != nil {
 		return "", err
 	}
@@ -123,6 +123,8 @@ func RenderRSS(documents []*Document, cfg FeedConfig) (string, error) {
 	return xml.String(), nil
 }
 
+const atomEpochFallback = "1970-01-01T00:00:00Z"
+
 // RenderAtom renders a valid, strictly escaped Atom 1.0 XML feed with RFC3339 UTC dates.
 // Draft documents are filtered out automatically even if passed directly.
 func RenderAtom(documents []*Document, cfg FeedConfig) (string, error) {
@@ -130,7 +132,7 @@ func RenderAtom(documents []*Document, cfg FeedConfig) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	feedURL, err := validateSiteURL(cfg.FeedURL)
+	feedURL, err := validateFeedURL(cfg.FeedURL)
 	if err != nil {
 		return "", err
 	}
@@ -138,7 +140,7 @@ func RenderAtom(documents []*Document, cfg FeedConfig) (string, error) {
 	channelLink := siteURL + basePath
 
 	items := filterAndLimitFeedDocs(documents, cfg.MaxItems)
-	feedUpdated := "1970-01-01T00:00:00Z"
+	feedUpdated := atomEpochFallback
 	if latest, ok := latestTimestamp(items); ok {
 		feedUpdated = latest.UTC().Format(time.RFC3339)
 	}
@@ -179,7 +181,7 @@ func RenderAtom(documents []*Document, cfg FeedConfig) (string, error) {
 
 	for _, doc := range items {
 		link := joinURL(siteURL, basePath, doc.Slug)
-		entryUpdated := feedUpdated
+		entryUpdated := atomEpochFallback
 		if ts, ok := parseContentTimestamp(doc.LastModified()); ok {
 			entryUpdated = ts.UTC().Format(time.RFC3339)
 		}
@@ -318,16 +320,14 @@ func parseContentTimestamp(raw string) (time.Time, bool) {
 	}
 	for _, layout := range []string{
 		time.RFC3339Nano,
-		time.RFC3339,
+		"2006-01-02T15:04:05.999999999-0700",
+		"2006-01-02T15:04:05-0700",
+		"2006-01-02 15:04:05Z07:00",
+		"2006-01-02 15:04:05-0700",
 		"2006-01-02 15:04:05",
 		"2006-01-02",
 	} {
 		if ts, err := time.Parse(layout, trimmed); err == nil {
-			return ts.UTC(), true
-		}
-	}
-	if len(trimmed) >= 10 {
-		if ts, err := time.Parse("2006-01-02", trimmed[:10]); err == nil {
 			return ts.UTC(), true
 		}
 	}

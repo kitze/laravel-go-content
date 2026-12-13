@@ -2,17 +2,21 @@ package content_test
 
 import (
 	"context"
+	"encoding/json"
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
 	"time"
+	"unicode/utf8"
 
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
@@ -595,5 +599,361 @@ func TestBrowseUnknownFilterTimestampsURLEscapingAndFeedAuthors(t *testing.T) {
 	assertValidXML(t, atom)
 	if !strings.Contains(atom, "<author>\n    <name>My Blog</name>\n  </author>") {
 		t.Fatalf("Atom missing fallback feed author when entry omits author:\n%s", atom)
+	}
+}
+
+func TestDateSortTransitivityAndStrictTimestampParsing(t *testing.T) {
+	t.Parallel()
+
+	// All 6 permutations of A (valid offset), B (valid UTC), C (invalid date) must yield identical order.
+	base := []*content.Document{
+		{Frontmatter: content.Frontmatter{Title: "A", Slug: "a", Date: "2026-03-01T00:15:00+02:00"}}, // 2026-02-28T22:15:00Z
+		{Frontmatter: content.Frontmatter{Title: "B", Slug: "b", Date: "2026-02-28T23:00:00Z"}},      // 2026-02-28T23:00:00Z (newer than A)
+		{Frontmatter: content.Frontmatter{Title: "C", Slug: "c", Date: "2026-02-29"}},                // invalid leap day
+	}
+	perms := [][3]int{
+		{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0},
+	}
+	for _, p := range perms {
+		col, err := content.FromDocuments([]*content.Document{base[p[0]], base[p[1]], base[p[2]]})
+		if err != nil {
+			t.Fatalf("FromDocuments(%v): %v", p, err)
+		}
+		got := col.Published()
+		if len(got) != 3 || got[0].Slug != "b" || got[1].Slug != "a" || got[2].Slug != "c" {
+			t.Fatalf("perm %v order = [%s, %s, %s], want [b, a, c]", p, got[0].Slug, got[1].Slug, got[2].Slug)
+		}
+	}
+
+	// Offset without colon (+0200) parses accurately, while malformed suffixes are NOT silently truncated to midnight.
+	col2, err := content.FromDocuments([]*content.Document{
+		{Frontmatter: content.Frontmatter{Title: "OffsetNoColon", Slug: "no-colon", Date: "2026-04-10T18:30:00+0200"}},
+		{Frontmatter: content.Frontmatter{Title: "BadSuffix", Slug: "bad-suffix", Date: "2026-04-10T99:99:99Z"}},
+		{Frontmatter: content.Frontmatter{Title: "DateOnly", Slug: "date-only", Date: "2026-04-10"}},
+	})
+	if err != nil {
+		t.Fatalf("FromDocuments timestamps: %v", err)
+	}
+	// 18:30+0200 is 16:30Z -> strictly after 2026-04-10T12:00:00Z, while date-only is 00:00Z.
+	// Malformed bad-suffix must NOT leak into PublishedAsOf.
+	asOfNoon := col2.PublishedAsOf("2026-04-10T12:00:00Z")
+	if len(asOfNoon) != 1 || asOfNoon[0].Slug != "date-only" {
+		t.Fatalf("PublishedAsOf noon got %+v, want only [date-only]", asOfNoon)
+	}
+	asOfEvening := col2.PublishedAsOf("2026-04-10T17:00:00Z")
+	if len(asOfEvening) != 2 || asOfEvening[0].Slug != "no-colon" || asOfEvening[1].Slug != "date-only" {
+		t.Fatalf("PublishedAsOf evening got %+v, want [no-colon, date-only]", asOfEvening)
+	}
+}
+
+func TestCollectionImmutabilityValidationAndJSONRoundTripSearch(t *testing.T) {
+	t.Parallel()
+
+	// Nil document and invalid/duplicate normalized slugs rejected.
+	if _, err := content.FromDocuments([]*content.Document{nil}); !errors.Is(err, content.ErrInvalidConfig) {
+		t.Fatalf("nil doc err=%v, want ErrInvalidConfig", err)
+	}
+	if _, err := content.FromDocuments([]*content.Document{{Frontmatter: content.Frontmatter{Title: "Bad", Slug: ""}}}); !errors.Is(err, content.ErrInvalidSlug) {
+		t.Fatalf("empty slug err=%v, want ErrInvalidSlug", err)
+	}
+	if _, err := content.FromDocuments([]*content.Document{
+		{Frontmatter: content.Frontmatter{Title: "A", Slug: "/hello/"}},
+		{Frontmatter: content.Frontmatter{Title: "B", Slug: "hello"}},
+	}); !errors.Is(err, content.ErrDuplicateSlug) {
+		t.Fatalf("duplicate normalized slug err=%v, want ErrDuplicateSlug", err)
+	}
+
+	// Non-canonical slug is normalized and retrievable; mutations to input or output do not corrupt Collection.
+	inputDoc, err := content.ParseDocument("orig.md", "---\ntitle: Original\nslug: /original/\ntags: [Go]\nauthor:\n  name: Ada\n  meta:\n    role: dev\n---\nUniqueBodyKeyword here.\n")
+	if err != nil {
+		t.Fatalf("ParseDocument: %v", err)
+	}
+	inputDoc.Slug = "/original/"
+	col, err := content.FromDocuments([]*content.Document{inputDoc})
+	if err != nil {
+		t.Fatalf("FromDocuments: %v", err)
+	}
+
+	// Mutate original input after construction.
+	inputDoc.Slug = "mutated-input"
+	inputDoc.Title = "Mutated"
+	inputDoc.Tags[0] = "MutatedTag"
+	inputDoc.Extra["author"].(map[string]any)["name"] = "Evil"
+
+	got, ok := col.Get("original")
+	if !ok || got.Slug != "original" || got.Title != "Original" || got.Tags[0] != "Go" || got.Extra["author"].(map[string]any)["name"] != "Ada" {
+		t.Fatalf("input mutation leaked into collection: %+v", got)
+	}
+
+	// Mutate returned document and summary.
+	summary := got.ToSummary()
+	summary.Tags[0] = "SummaryMutated"
+	summary.Extra["author"].(map[string]any)["name"] = "SummaryEvil"
+	if got.Tags[0] != "Go" || got.Extra["author"].(map[string]any)["name"] != "Ada" {
+		t.Fatalf("ToSummary mutation leaked into source document: %+v", got)
+	}
+
+	got.Slug = "renamed"
+	got.Title = "Renamed"
+	got.Tags[0] = "RenamedTag"
+	got.Extra["author"].(map[string]any)["name"] = "Changed"
+
+	gotAgain, ok := col.Get("original")
+	if !ok || gotAgain.Slug != "original" || gotAgain.Title != "Original" || gotAgain.Tags[0] != "Go" || gotAgain.Extra["author"].(map[string]any)["name"] != "Ada" {
+		t.Fatalf("output mutation corrupted collection: %+v", gotAgain)
+	}
+
+	// Concurrent reads + caller mutations under -race.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 20 {
+				d, ok := col.Get("original")
+				if !ok || d.Slug != "original" {
+					t.Errorf("concurrent Get failed")
+					return
+				}
+				d.Slug = "other"
+				d.Tags[0] = "x"
+				if len(col.Search("UniqueBodyKeyword")) != 1 {
+					t.Errorf("concurrent Search failed")
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	// JSON round-trip preserves body search via Markdown plainText reconstruction.
+	encoded, err := json.Marshal(gotAgain)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	var restored content.Document
+	if err := json.Unmarshal(encoded, &restored); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	restoredCol, err := content.FromDocuments([]*content.Document{&restored})
+	if err != nil {
+		t.Fatalf("FromDocuments(restored): %v", err)
+	}
+	if hits := restoredCol.Search("UniqueBodyKeyword"); len(hits) != 1 || hits[0].Slug != "original" {
+		t.Fatalf("body search failed after JSON round-trip: %+v", hits)
+	}
+}
+
+func TestFacetSlugCollisionsAndPaginationDefaults(t *testing.T) {
+	t.Parallel()
+
+	col, err := content.FromDocuments([]*content.Document{
+		{Frontmatter: content.Frontmatter{Title: "C Post", Slug: "c-post", Tags: []string{"C"}, Category: "C"}},
+		{Frontmatter: content.Frontmatter{Title: "C# Post", Slug: "csharp-post", Tags: []string{"C#"}, Category: "C#"}},
+		{Frontmatter: content.Frontmatter{Title: "C++ Post", Slug: "cpp-post", Tags: []string{"C++"}, Category: "C++"}},
+		{Frontmatter: content.Frontmatter{Title: "Bang Post", Slug: "bang-post", Tags: []string{"!!!"}, Category: "!!!"}},
+		{Frontmatter: content.Frontmatter{Title: "Q Post", Slug: "q-post", Tags: []string{"???"}, Category: "???"}},
+	})
+	if err != nil {
+		t.Fatalf("FromDocuments: %v", err)
+	}
+
+	tags := col.Tags()
+	slugByTag := map[string]string{}
+	for _, tc := range tags {
+		slugByTag[tc.Tag] = tc.Slug
+	}
+	if slugByTag["C"] == slugByTag["C#"] || slugByTag["C#"] == slugByTag["C++"] || slugByTag["C"] == slugByTag["C++"] {
+		t.Fatalf("expected unique slugs for C/C#/C++, got %+v", tags)
+	}
+
+	for _, tc := range []struct {
+		query    string
+		wantSlug string
+		wantName string
+	}{
+		{"C++", "cpp-post", "C++"},
+		{slugByTag["C++"], "cpp-post", "C++"},
+		{"C#", "csharp-post", "C#"},
+		{slugByTag["C#"], "csharp-post", "C#"},
+		{"C", "c-post", "C"},
+		{"!!!", "bang-post", "!!!"},
+		{"???", "q-post", "???"},
+	} {
+		byTag := col.ByTag(tc.query)
+		if len(byTag) != 1 || byTag[0].Slug != tc.wantSlug {
+			t.Fatalf("ByTag(%q) = %+v, want [%s]", tc.query, byTag, tc.wantSlug)
+		}
+		br := col.Browse(content.BrowseQuery{Tag: tc.query})
+		if len(br.Items) != 1 || br.Items[0].Slug != tc.wantSlug || br.ActiveTag != tc.wantName {
+			t.Fatalf("Browse(Tag=%q) = items:%+v active:%q, want [%s] / %q", tc.query, br.Items, br.ActiveTag, tc.wantSlug, tc.wantName)
+		}
+		byCat := col.ByCategory(tc.query)
+		if len(byCat) != 1 || byCat[0].Slug != tc.wantSlug {
+			t.Fatalf("ByCategory(%q) = %+v, want [%s]", tc.query, byCat, tc.wantSlug)
+		}
+	}
+
+	// Pagination default consistency: Paginate(1, 0) matches Browse(BrowseQuery{}).
+	docs := make([]*content.Document, 15)
+	for i := range docs {
+		docs[i] = &content.Document{
+			Frontmatter: content.Frontmatter{
+				Title: fmt.Sprintf("Doc %02d", i+1),
+				Slug:  fmt.Sprintf("doc-%02d", i+1),
+			},
+		}
+	}
+	bigCol, err := content.FromDocuments(docs)
+	if err != nil {
+		t.Fatalf("FromDocuments(15): %v", err)
+	}
+	pg := bigCol.Paginate(1, 0)
+	br := bigCol.Browse(content.BrowseQuery{})
+	if pg.PerPage != content.DefaultPostsPerPage || pg.PerPage != br.PerPage || pg.PageCount != br.PageCount || len(pg.Items) != len(br.Items) {
+		t.Fatalf("Paginate(1,0) = (perPage=%d, pages=%d, items=%d), Browse = (perPage=%d, pages=%d, items=%d)",
+			pg.PerPage, pg.PageCount, len(pg.Items), br.PerPage, br.PageCount, len(br.Items))
+	}
+}
+
+func TestMarkdownExcerptCodeIsolationTablesAndTruncation(t *testing.T) {
+	t.Parallel()
+
+	// 1. Excerpt markers inside inline code, fenced code, and indented code must stay literal.
+	mdCode := "Intro paragraph here.\n\nInline `<!-- more -->` stays.\n\n```html\n<!-- more -->\n```\n\n    <!-- excerpt -->\n\nEnding."
+	out, err := content.RenderMarkdown(mdCode, content.DefaultRenderOptions())
+	if err != nil {
+		t.Fatalf("RenderMarkdown(code): %v", err)
+	}
+	if !strings.Contains(out.HTML, "&lt;!-- more --&gt;") || !strings.Contains(out.HTML, "&lt;!-- excerpt --&gt;") {
+		t.Fatalf("literal code markers were corrupted in HTML:\n%s", out.HTML)
+	}
+	if out.Excerpt != "Intro paragraph here." {
+		t.Fatalf("unexpected excerpt when markers are only in code: %q", out.Excerpt)
+	}
+
+	// 2. Explicit excerpt preserves heading separation and autolink text.
+	mdExplicit := "# Heading\n\nRead <https://example.com> today.\n\n<!-- more -->\n\nBody after marker."
+	out2, err := content.RenderMarkdown(mdExplicit, content.DefaultRenderOptions())
+	if err != nil {
+		t.Fatalf("RenderMarkdown(explicit): %v", err)
+	}
+	if out2.Excerpt != "Heading Read https://example.com today." {
+		t.Fatalf("explicit excerpt = %q, want %q", out2.Excerpt, "Heading Read https://example.com today.")
+	}
+
+	// 3. GFM table cells are space-separated in PlainText and counted accurately.
+	mdTable := "| Col1 | Col2 |\n| --- | --- |\n| Go | Laravel |\n| Fast | Safe |\n"
+	out3, err := content.RenderMarkdown(mdTable, content.DefaultRenderOptions())
+	if err != nil {
+		t.Fatalf("RenderMarkdown(table): %v", err)
+	}
+	if strings.Contains(out3.PlainText, "GoLaravel") || out3.WordCount != 6 {
+		t.Fatalf("table plainText=%q wordCount=%d, want 6 separate words", out3.PlainText, out3.WordCount)
+	}
+
+	// 4. Excerpt truncation never exceeds ExcerptMaxChars (ASCII and Unicode).
+	for _, s := range []string{
+		strings.Repeat("a", 100),
+		strings.Repeat("é", 100),
+	} {
+		opts := content.DefaultRenderOptions()
+		opts.ExcerptMaxChars = 32
+		res, err := content.RenderMarkdown(s, opts)
+		if err != nil {
+			t.Fatalf("RenderMarkdown(trunc): %v", err)
+		}
+		if n := utf8.RuneCountInString(res.Excerpt); n > 32 {
+			t.Fatalf("excerpt rune count = %d (> 32): %q", n, res.Excerpt)
+		}
+	}
+}
+
+func TestSiteURLValidationSitemapLastModAndAtomUndatedStability(t *testing.T) {
+	t.Parallel()
+
+	col, err := content.FromDocuments([]*content.Document{
+		{Frontmatter: content.Frontmatter{Title: "DateOnly", Slug: "d1", Date: "2026-04-10"}},
+		{Frontmatter: content.Frontmatter{Title: "SpaceTS", Slug: "d2", Date: "2026-04-10 15:30:00"}},
+		{Frontmatter: content.Frontmatter{Title: "OffsetTS", Slug: "d3", Date: "2026-04-10T18:30:00+02:00"}},
+		{Frontmatter: content.Frontmatter{Title: "BadDate", Slug: "d4", Date: "not-a-date"}},
+		{Frontmatter: content.Frontmatter{Title: "Undated", Slug: "d5"}},
+	})
+	if err != nil {
+		t.Fatalf("FromDocuments: %v", err)
+	}
+
+	// SiteURL with query or fragment must be rejected; FeedURL may keep a query string.
+	for _, bad := range []string{
+		"https://example.com?lang=en",
+		"https://example.com?",
+		"https://example.com#frag",
+	} {
+		if _, err := col.SitemapEntries(bad, "/blog"); !errors.Is(err, content.ErrInvalidConfig) {
+			t.Fatalf("SitemapEntries(%q) err=%v, want ErrInvalidConfig", bad, err)
+		}
+		cfg := content.DefaultFeedConfig("Blog", bad, "/blog", "https://example.com/rss.xml", "Desc")
+		if _, err := col.ToRSS(cfg); !errors.Is(err, content.ErrInvalidConfig) {
+			t.Fatalf("ToRSS(siteURL=%q) err=%v, want ErrInvalidConfig", bad, err)
+		}
+	}
+
+	// Valid SiteURL with path prefix and FeedURL with query string succeeds.
+	okCfg := content.DefaultFeedConfig("Blog", "https://example.com/site/", "/blog", "https://example.com/rss.xml?format=rss", "Desc")
+	rss, err := col.ToRSS(okCfg)
+	if err != nil {
+		t.Fatalf("ToRSS with path prefix + feed query failed: %v", err)
+	}
+	if !strings.Contains(rss, "https://example.com/site/blog/d1") || !strings.Contains(rss, "https://example.com/rss.xml?format=rss") {
+		t.Fatalf("unexpected RSS URLs:\n%s", rss)
+	}
+
+	// Sitemap lastmod normalization.
+	entries, err := col.SitemapEntries("https://example.com", "/blog")
+	if err != nil {
+		t.Fatalf("SitemapEntries: %v", err)
+	}
+	lastModBySlug := map[string]string{}
+	for _, e := range entries {
+		parts := strings.Split(e.Loc, "/")
+		lastModBySlug[parts[len(parts)-1]] = e.LastMod
+	}
+	if lastModBySlug["d1"] != "2026-04-10" ||
+		lastModBySlug["d2"] != "2026-04-10T15:30:00Z" ||
+		lastModBySlug["d3"] != "2026-04-10T16:30:00Z" ||
+		lastModBySlug["d4"] != "" ||
+		lastModBySlug["d5"] != "" {
+		t.Fatalf("unexpected sitemap lastmods: %+v", lastModBySlug)
+	}
+
+	// Atom undated entries retain stable <updated> when a newer dated article is added.
+	atomCfg := content.DefaultFeedConfig("Blog", "https://example.com", "/blog", "https://example.com/atom.xml", "Desc")
+	docUndated := &content.Document{Frontmatter: content.Frontmatter{Title: "Evergreen", Slug: "evergreen"}}
+	docOld := &content.Document{Frontmatter: content.Frontmatter{Title: "Old", Slug: "old", Date: "2026-01-01"}}
+	docNew := &content.Document{Frontmatter: content.Frontmatter{Title: "New", Slug: "new", Date: "2026-06-01"}}
+
+	atom1, err := content.RenderAtom([]*content.Document{docOld, docUndated}, atomCfg)
+	if err != nil {
+		t.Fatalf("RenderAtom 1: %v", err)
+	}
+	atom2, err := content.RenderAtom([]*content.Document{docNew, docOld, docUndated}, atomCfg)
+	if err != nil {
+		t.Fatalf("RenderAtom 2: %v", err)
+	}
+	extractEntryUpdated := func(feedXML, slug string) string {
+		marker := "<id>https://example.com/blog/" + slug + "</id>"
+		idx := strings.Index(feedXML, marker)
+		if idx < 0 {
+			t.Fatalf("missing entry %s", slug)
+		}
+		rest := feedXML[idx:]
+		start := strings.Index(rest, "<updated>")
+		end := strings.Index(rest, "</updated>")
+		return rest[start+len("<updated>") : end]
+	}
+	u1 := extractEntryUpdated(atom1, "evergreen")
+	u2 := extractEntryUpdated(atom2, "evergreen")
+	if u1 != u2 || u1 == "2026-01-01T00:00:00Z" || u2 == "2026-06-01T00:00:00Z" {
+		t.Fatalf("undated Atom entry <updated> shifted: before=%q after=%q", u1, u2)
 	}
 }

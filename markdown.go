@@ -11,6 +11,7 @@ import (
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/ast"
 	"github.com/yuin/goldmark/extension"
+	extast "github.com/yuin/goldmark/extension/ast"
 	"github.com/yuin/goldmark/parser"
 	"github.com/yuin/goldmark/renderer"
 	"github.com/yuin/goldmark/renderer/html"
@@ -93,28 +94,69 @@ type RenderedMarkdown struct {
 func RenderMarkdown(markdown string, opts RenderOptions) (RenderedMarkdown, error) {
 	opts = opts.normalized()
 
-	explicitExcerptMD, hasExplicitExcerpt := extractBeforeExcerptMarker(markdown)
-	cleanedMD := stripExcerptMarkers(markdown)
-	src := []byte(cleanedMD)
-
+	src := []byte(markdown)
 	md := buildGoldmark(opts)
 	doc := md.Parser().Parse(text.NewReader(src))
 
 	var (
-		toc             []Heading
-		usedIDs         = make(map[string]int)
-		firstH1         string
-		plainBuf        strings.Builder
-		firstParaBuf    strings.Builder
-		inFirstPara     bool
-		firstParaDone   bool
-		inCodeBlock     bool
+		toc                  []Heading
+		usedIDs              = make(map[string]int)
+		firstH1              string
+		plainBuf             strings.Builder
+		firstParaBuf         strings.Builder
+		inFirstPara          bool
+		firstParaDone        bool
+		inCodeBlock          bool
+		hasExplicitExcerpt   bool
+		explicitExcerptPlain string
+		nodesToRemove        []ast.Node
 	)
 
+	appendSpace := func(b *strings.Builder) {
+		if b.Len() == 0 {
+			return
+		}
+		s := b.String()
+		last := s[len(s)-1]
+		if last != ' ' && last != '\n' {
+			b.WriteByte(' ')
+		}
+	}
+	appendNewline := func(b *strings.Builder) {
+		if b.Len() == 0 {
+			return
+		}
+		s := b.String()
+		if s[len(s)-1] != '\n' {
+			b.WriteByte('\n')
+		}
+	}
+
 	// Walk AST to assign stable deduplicated heading anchor IDs, sanitize unsafe URLs,
+	// detect standalone/inline HTML excerpt directives outside code contexts,
 	// and collect plain text / first paragraph for word count & excerpt.
 	_ = ast.Walk(doc, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
 		switch node := n.(type) {
+		case *ast.HTMLBlock:
+			if entering && isExcerptMarkerText(htmlBlockText(node, src)) {
+				if !hasExplicitExcerpt {
+					hasExplicitExcerpt = true
+					explicitExcerptPlain = plainBuf.String()
+				}
+				nodesToRemove = append(nodesToRemove, node)
+				return ast.WalkSkipChildren, nil
+			}
+
+		case *ast.RawHTML:
+			if entering && isExcerptMarkerText(rawHTMLText(node, src)) {
+				if !hasExplicitExcerpt {
+					hasExplicitExcerpt = true
+					explicitExcerptPlain = plainBuf.String()
+				}
+				nodesToRemove = append(nodesToRemove, node)
+				return ast.WalkSkipChildren, nil
+			}
+
 		case *ast.Heading:
 			if entering {
 				headingText := strings.TrimSpace(extractNodePlainText(node, src))
@@ -146,9 +188,7 @@ func RenderMarkdown(markdown string, opts RenderOptions) (RenderedMarkdown, erro
 					ID:    uniqueID,
 				})
 				if headingText != "" {
-					if plainBuf.Len() > 0 && !strings.HasSuffix(plainBuf.String(), "\n") {
-						plainBuf.WriteByte('\n')
-					}
+					appendNewline(&plainBuf)
 					plainBuf.WriteString(headingText)
 					plainBuf.WriteByte('\n')
 				}
@@ -176,14 +216,27 @@ func RenderMarkdown(markdown string, opts RenderOptions) (RenderedMarkdown, erro
 						firstParaDone = true
 					}
 				}
-				if plainBuf.Len() > 0 && !strings.HasSuffix(plainBuf.String(), "\n") {
-					plainBuf.WriteByte('\n')
-				}
+				appendNewline(&plainBuf)
+			}
+
+		case *ast.TextBlock:
+			if !entering {
+				appendNewline(&plainBuf)
 			}
 
 		case *ast.ListItem, *ast.Blockquote:
-			if !entering && plainBuf.Len() > 0 && !strings.HasSuffix(plainBuf.String(), " ") && !strings.HasSuffix(plainBuf.String(), "\n") {
-				plainBuf.WriteByte(' ')
+			if !entering {
+				appendSpace(&plainBuf)
+			}
+
+		case *extast.TableCell:
+			if !entering {
+				appendSpace(&plainBuf)
+			}
+
+		case *extast.TableRow, *extast.TableHeader:
+			if !entering {
+				appendNewline(&plainBuf)
 			}
 
 		case *ast.Link:
@@ -232,6 +285,12 @@ func RenderMarkdown(markdown string, opts RenderOptions) (RenderedMarkdown, erro
 		return ast.WalkContinue, nil
 	})
 
+	for _, node := range nodesToRemove {
+		if parent := node.Parent(); parent != nil {
+			parent.RemoveChild(parent, node)
+		}
+	}
+
 	var htmlBuf bytes.Buffer
 	if err := md.Renderer().Render(&htmlBuf, src, doc); err != nil {
 		return RenderedMarkdown{}, err
@@ -247,8 +306,7 @@ func RenderMarkdown(markdown string, opts RenderOptions) (RenderedMarkdown, erro
 	var excerpt string
 	switch {
 	case hasExplicitExcerpt:
-		exPlain := stripMarkdownToPlainText(explicitExcerptMD, opts)
-		excerpt = truncateExcerpt(exPlain, opts.ExcerptMaxChars)
+		excerpt = truncateExcerpt(explicitExcerptPlain, opts.ExcerptMaxChars)
 	case strings.TrimSpace(firstParaBuf.String()) != "":
 		excerpt = truncateExcerpt(firstParaBuf.String(), opts.ExcerptMaxChars)
 	default:
@@ -332,32 +390,33 @@ func extractNodePlainText(root ast.Node, src []byte) string {
 	return b.String()
 }
 
-func stripMarkdownToPlainText(markdown string, opts RenderOptions) string {
-	src := []byte(markdown)
-	md := buildGoldmark(opts)
-	doc := md.Parser().Parse(text.NewReader(src))
+func htmlBlockText(node *ast.HTMLBlock, src []byte) string {
 	var b strings.Builder
-	_ = ast.Walk(doc, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
-		switch node := n.(type) {
-		case *ast.Text:
-			if entering {
-				b.Write(node.Segment.Value(src))
-				if node.SoftLineBreak() || node.HardLineBreak() {
-					b.WriteByte(' ')
-				}
-			}
-		case *ast.String:
-			if entering {
-				b.Write(node.Value)
-			}
-		case *ast.Paragraph:
-			if !entering && b.Len() > 0 && !strings.HasSuffix(b.String(), " ") {
-				b.WriteByte(' ')
-			}
-		}
-		return ast.WalkContinue, nil
-	})
+	lines := node.Lines()
+	for i := 0; i < lines.Len(); i++ {
+		seg := lines.At(i)
+		b.Write(seg.Value(src))
+	}
 	return b.String()
+}
+
+func rawHTMLText(node *ast.RawHTML, src []byte) string {
+	var b strings.Builder
+	for i := 0; i < node.Segments.Len(); i++ {
+		seg := node.Segments.At(i)
+		b.Write(seg.Value(src))
+	}
+	return b.String()
+}
+
+func isExcerptMarkerText(raw string) bool {
+	trimmed := strings.TrimSpace(asciiLower(raw))
+	for _, marker := range excerptMarkers {
+		if trimmed == marker {
+			return true
+		}
+	}
+	return false
 }
 
 func deduplicateID(base string, used map[string]int) string {
@@ -432,62 +491,18 @@ func asciiLower(s string) string {
 	return string(b)
 }
 
-func extractBeforeExcerptMarker(markdown string) (string, bool) {
-	lower := asciiLower(markdown)
-	earliest := -1
-	for _, marker := range excerptMarkers {
-		if pos := strings.Index(lower, marker); pos >= 0 && (earliest < 0 || pos < earliest) {
-			earliest = pos
-		}
-	}
-	if earliest >= 0 {
-		return markdown[:earliest], true
-	}
-	return "", false
-}
-
-func stripExcerptMarkers(markdown string) string {
-	lower := asciiLower(markdown)
-	var b strings.Builder
-	i := 0
-	last := 0
-	for i < len(lower) {
-		matched := 0
-		if lower[i] == '<' {
-			for _, marker := range excerptMarkers {
-				if strings.HasPrefix(lower[i:], marker) {
-					matched = len(marker)
-					break
-				}
-			}
-		}
-		if matched > 0 {
-			if b.Cap() == 0 {
-				b.Grow(len(markdown))
-			}
-			b.WriteString(markdown[last:i])
-			i += matched
-			last = i
-			continue
-		}
-		i++
-	}
-	if last == 0 {
-		return markdown
-	}
-	b.WriteString(markdown[last:])
-	return b.String()
-}
-
 func truncateExcerpt(input string, maxChars int) string {
 	collapsed := strings.Join(strings.Fields(input), " ")
 	runes := []rune(collapsed)
 	if len(runes) <= maxChars {
 		return collapsed
 	}
-	cut := maxChars
+	cut := maxChars - 1
+	if cut <= 0 {
+		return "…"
+	}
 	// Back off to nearest word boundary if it keeps at least half the budget.
-	for i := cut; i >= cut/2; i-- {
+	for i := cut; i >= cut/2 && i > 0; i-- {
 		if runes[i-1] == ' ' {
 			cut = i - 1
 			break
